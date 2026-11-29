@@ -1,0 +1,6 @@
+{
+  "name": "KhaanaX",
+  "description": "Indian food delivery platform connecting local regional kitchens with customers via real-time delivery map tracking, secure UPI/Card/COD checkout, and a restaurant owner portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

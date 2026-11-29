@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KhaanaX — Regional Indian Food Delivery</title>
+    <meta
+      name="description"
+      content="Indian food delivery platform connecting local regional kitchens with customers via real-time delivery map tracking, secure UPI/Card/COD checkout, and a restaurant owner portal."
+    />
+    <meta property="og:title" content="KhaanaX — Regional Indian Food Delivery" />
+    <meta
+      property="og:description"
+      content="Order from curated regional Indian kitchens with live rider map tracking and secure UPI, Card, or Cash on Delivery checkout."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="topbar" role="banner">
+      <div class="topbar-inner">
+        <!-- Zone 1: Single-line Brand Wordmark -->
+        <a href="#home" class="brand-wordmark" data-nav="home">KhaanaX</a>
+
+        <!-- Zone 2: 4 concise single-line text navigation links -->
+        <nav class="topbar-nav" aria-label="Primary navigation">
+          <a href="#home" class="nav-link" data-nav="home">Restaurants</a>
+          <a href="#track" class="nav-link" data-nav="track">Track Order</a>
+          <a href="#partner" class="nav-link" data-nav="partner">Partner Kitchen</a>
+          <button type="button" class="nav-link nav-link-btn" id="nav-auth-btn">Sign In</button>
+        </nav>
+
+        <!-- Zone 3: 1 Primary CTA -->
+        <div class="topbar-action">
+          <button type="button" class="btn-primary topbar-bag-btn" id="open-bag-btn" aria-label="Open food bag">
+            <span id="topbar-bag-label">Bag · ₹0</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="app-main" class="app-main" tabindex="-1"></main>
+
+    <footer class="site-footer" role="contentinfo">
+      <div class="footer-inner">
+        <span class="footer-brand">KhaanaX · Regional Indian Kitchens & Live Delivery</span>
+        <div class="footer-links">
+          <a href="#home" class="footer-link">Browse Kitchens</a>
+          <a href="#track" class="footer-link">Track Live Order</a>
+          <a href="#partner" class="footer-link">Partner With Us</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Slide-over Cart Drawer -->
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+    <aside
+      id="cart-drawer"
+      class="cart-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Your Food Bag"
+      hidden
+    ></aside>
+
+    <!-- Dynamic Modal Root (Checkout, Auth, Menu Editor) -->
+    <div id="modal-root" class="modal-root" hidden></div>
+
+    <!-- Accessible Toast Region -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
