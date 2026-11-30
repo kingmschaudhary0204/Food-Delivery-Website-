@@ -4,10 +4,49 @@ import { state } from '../store.js';
 const HERO_IMAGE = '/src/assets/images/hero_indian_feast_1795974606546.jpg';
 const CUISINES = ['All', 'North Indian', 'South Indian', 'Biryani', 'Street Chaat', 'Coastal'];
 
+function cuisineAccentClass(cuisine) {
+  const c = (cuisine || '').toLowerCase();
+  if (c.includes('south')) return 'is-south';
+  if (c.includes('biryani')) return 'is-biryani';
+  if (c.includes('chaat')) return 'is-chaat';
+  if (c.includes('coastal')) return 'is-coastal';
+  return 'is-north';
+}
+
+function attach3DTilt(targetEl, maxDeg, vars) {
+  const rxVar = vars.rx;
+  const ryVar = vars.ry;
+  const glareXVar = vars.gx;
+  const glareYVar = vars.gy;
+
+  targetEl.addEventListener('pointermove', (e) => {
+    const rect = targetEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const px = (e.clientX - rect.left) / rect.width;
+    const py = (e.clientY - rect.top) / rect.height;
+    const rotateY = ((px - 0.5) * 2 * maxDeg).toFixed(2);
+    const rotateX = ((0.5 - py) * 2 * maxDeg).toFixed(2);
+
+    targetEl.classList.add('is-interacting');
+    targetEl.style.setProperty(rxVar, `${rotateX}deg`);
+    targetEl.style.setProperty(ryVar, `${rotateY}deg`);
+    if (glareXVar) targetEl.style.setProperty(glareXVar, `${Math.round(px * 100)}%`);
+    if (glareYVar) targetEl.style.setProperty(glareYVar, `${Math.round(py * 100)}%`);
+  });
+
+  targetEl.addEventListener('pointerleave', () => {
+    targetEl.classList.remove('is-interacting');
+    targetEl.style.removeProperty(rxVar);
+    targetEl.style.removeProperty(ryVar);
+    if (glareXVar) targetEl.style.removeProperty(glareXVar);
+    if (glareYVar) targetEl.style.removeProperty(glareYVar);
+  });
+}
+
 export function renderStorefront(container, actions) {
   clear(container);
 
-  // 1. Editorial Split Hero
+  // 1. Colourful Editorial Split Hero with 3D Interactive Culinary Stage
   const searchInput = el('input', {
     type: 'search',
     className: 'hero-search-input',
@@ -31,9 +70,43 @@ export function renderStorefront(container, actions) {
     el('button', { type: 'submit', className: 'btn-primary', text: 'Find Food' })
   );
 
+  const hero3DCard = el(
+    'div',
+    { className: 'hero-3d-card' },
+    el(
+      'div',
+      { className: 'hero-3d-frame' },
+      safeImage(
+        HERO_IMAGE,
+        'Overhead spread of regional Indian curries, garlic naan, saffron rice, and brass bowls',
+        'KhaanaX Regional Feast'
+      ),
+      el('div', { className: 'hero-3d-sheen', 'aria-hidden': 'true' })
+    ),
+    el(
+      'div',
+      { className: 'hero-3d-float-layer hero-3d-float-top', 'aria-hidden': 'true' },
+      el('p', { className: 'hero-float-kicker', text: 'Live Tandoor & Tawa' }),
+      el('p', { className: 'hero-float-val', text: 'Fresh in 24–32 mins' })
+    ),
+    el(
+      'div',
+      { className: 'hero-3d-float-layer hero-3d-float-bottom', 'aria-hidden': 'true' },
+      el('p', { className: 'hero-float-kicker', style: 'color:var(--veg);', text: 'Street-Level Tracking' }),
+      el('p', { className: 'hero-float-val', text: '5 Regional Indian Kitchens' })
+    )
+  );
+
+  attach3DTilt(hero3DCard, 9, {
+    rx: '--tilt-x',
+    ry: '--tilt-y',
+    gx: '--glare-x',
+    gy: '--glare-y',
+  });
+
   const heroSection = el(
     'section',
-    { className: 'hero-section' },
+    { className: 'hero-section is-home-vivid' },
     el(
       'div',
       { className: 'hero-grid' },
@@ -41,13 +114,16 @@ export function renderStorefront(container, actions) {
         'div',
         { className: 'hero-copy' },
         el('p', {
-          className: 'hero-eyebrow',
+          className: 'hero-eyebrow hero-eyebrow-vivid',
           text: 'Regional Indian Kitchens · Indiranagar, Jayanagar & Koramangala',
         }),
-        el('h1', {
-          className: 'hero-title',
-          text: 'Neighborhood Indian kitchens, tracked from flame to doorstep.',
-        }),
+        el(
+          'h1',
+          { className: 'hero-title' },
+          'Neighborhood Indian kitchens, ',
+          el('span', { className: 'hero-title-accent', text: 'tracked live' }),
+          ' from flame to doorstep.'
+        ),
         el('p', {
           className: 'hero-subtitle',
           text: 'Order slow-simmered dals, wood-fired biryanis, crisp dosas, and artisanal chaat directly from independent local kitchens with real-time rider tracking.',
@@ -56,18 +132,14 @@ export function renderStorefront(container, actions) {
         el(
           'div',
           { className: 'hero-proof-row' },
-          el('span', { text: 'Free delivery above ₹499' }),
+          el('span', { style: 'color:#9a3412;font-weight:600;', text: 'Free delivery above ₹499' }),
           el('span', { className: 'meta-sep', 'aria-hidden': 'true', text: '·' }),
-          el('span', { text: 'Live street-map rider tracking' }),
+          el('span', { style: 'color:var(--veg);font-weight:600;', text: 'Live street-map rider tracking' }),
           el('span', { className: 'meta-sep', 'aria-hidden': 'true', text: '·' }),
           el('span', { text: 'UPI, Card & Cash on Delivery' })
         )
       ),
-      el(
-        'div',
-        { className: 'hero-media' },
-        safeImage(HERO_IMAGE, 'Overhead spread of regional Indian curries, garlic naan, saffron rice, and brass bowls', 'KhaanaX Regional Feast')
-      )
+      el('div', { className: 'hero-3d-stage' }, hero3DCard)
     )
   );
 
@@ -84,22 +156,19 @@ export function renderStorefront(container, actions) {
         el('p', { className: 'section-kicker', text: '01. Curated Local Kitchens' }),
         el('h2', { className: 'section-title', text: 'Kitchens cooking right now' })
       ),
-      el(
-        'p',
-        {
-          className: 'form-hint',
-          text: state.loadingRestaurants
-            ? 'Loading kitchens...'
-            : `${state.restaurants.length} regional ${state.restaurants.length === 1 ? 'kitchen' : 'kitchens'} available`,
-        }
-      )
+      el('p', {
+        className: 'form-hint',
+        text: state.loadingRestaurants
+          ? 'Loading kitchens...'
+          : `${state.restaurants.length} regional ${state.restaurants.length === 1 ? 'kitchen' : 'kitchens'} available`,
+      })
     )
   );
 
-  // Interactive Segmented Cuisine Filter Bar
+  // Colourful Segmented Cuisine Filter Bar
   const segmentedBar = el(
     'div',
-    { className: 'segmented-bar', role: 'tablist', 'aria-label': 'Filter by cuisine' },
+    { className: 'segmented-bar is-vivid', role: 'tablist', 'aria-label': 'Filter by cuisine' },
     CUISINES.map((cuisine) =>
       el('button', {
         type: 'button',
@@ -144,7 +213,7 @@ export function renderStorefront(container, actions) {
 
   pageContainer.appendChild(toolbar);
 
-  // Loading Skeletons / Empty State / Restaurant Grid
+  // Loading Skeletons / Empty State / 3D Colourful Restaurant Grid
   if (state.loadingRestaurants) {
     const skGrid = el('div', { className: 'restaurant-grid' });
     for (let i = 0; i < 3; i++) {
@@ -196,9 +265,10 @@ export function renderStorefront(container, actions) {
         'button',
         {
           type: 'button',
-          className: 'restaurant-card',
+          className: 'restaurant-card is-3d-card',
           onClick: () => actions.navigate(`#restaurant/${r.id}`),
         },
+        el('div', { className: `cuisine-accent-bar ${cuisineAccentClass(r.cuisine)}`, 'aria-hidden': 'true' }),
         cardMedia,
         el(
           'div',
@@ -235,18 +305,19 @@ export function renderStorefront(container, actions) {
         )
       );
 
-      grid.appendChild(card);
+      attach3DTilt(card, 5, { rx: '--card-rx', ry: '--card-ry' });
+      grid.appendChild(el('div', { className: 'card-3d-perspective' }, card));
     }
     pageContainer.appendChild(grid);
   }
 
-  // 3. Editorial Craft & Live Tracking Section
+  // 3. Colourful 3D Editorial Craft & Live Tracking Section
   const craftBand = el(
     'section',
-    { className: 'editorial-band', 'aria-label': 'How KhaanaX works' },
+    { className: 'editorial-band is-vivid-3d', 'aria-label': 'How KhaanaX works' },
     el(
       'div',
-      {},
+      { className: 'editorial-pillar-3d is-saffron' },
       el('p', { className: 'editorial-pillar-num', text: '01' }),
       el('h3', { className: 'editorial-pillar-title', text: 'Direct from local kitchens' }),
       el('p', {
@@ -256,7 +327,7 @@ export function renderStorefront(container, actions) {
     ),
     el(
       'div',
-      {},
+      { className: 'editorial-pillar-3d is-terracotta' },
       el('p', { className: 'editorial-pillar-num', text: '02' }),
       el('h3', { className: 'editorial-pillar-title', text: 'Verified Indian payments' }),
       el('p', {
@@ -266,7 +337,7 @@ export function renderStorefront(container, actions) {
     ),
     el(
       'div',
-      {},
+      { className: 'editorial-pillar-3d is-cardamom' },
       el('p', { className: 'editorial-pillar-num', text: '03' }),
       el('h3', { className: 'editorial-pillar-title', text: 'Real-time street tracking' }),
       el('p', {

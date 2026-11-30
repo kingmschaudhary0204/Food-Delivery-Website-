@@ -39,8 +39,13 @@
 
         <!-- Zone 3: 1 Primary CTA -->
         <div class="topbar-action">
-          <button type="button" class="btn-primary topbar-bag-btn" id="open-bag-btn" aria-label="Open food bag">
-            <span id="topbar-bag-label">Bag · ₹0</span>
+          <button type="button" class="btn-primary topbar-bag-btn" id="open-bag-btn" aria-label="Open cart">
+            <svg class="topbar-cart-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="9" cy="20" r="1.5"></circle>
+              <circle cx="18" cy="20" r="1.5"></circle>
+              <path d="M2.5 4h2.8l2.2 10.5a1.5 1.5 0 0 0 1.5 1.2h8.8a1.5 1.5 0 0 0 1.45-1.15L21 7.5H6.2"></path>
+            </svg>
+            <span id="topbar-bag-label">Cart</span>
           </button>
         </div>
       </div>
@@ -63,10 +68,10 @@
     <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
     <aside
       id="cart-drawer"
-      class="cart-drawer"
+      class="cart-drawer cart-drawer-dark"
       role="dialog"
       aria-modal="true"
-      aria-label="Your Food Bag"
+      aria-label="Your cart"
       hidden
     ></aside>
 

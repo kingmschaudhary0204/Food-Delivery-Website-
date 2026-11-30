@@ -733,9 +733,22 @@ async function startServer() {
       subtotalInr += dish.price_inr * quantity;
     }
 
-    const gstInr = Math.round(subtotalInr * 0.05);
-    const deliveryFeeInr = subtotalInr >= 499 ? 0 : 45;
-    const totalInr = subtotalInr + gstInr + deliveryFeeInr;
+    const cleanCoupon =
+      typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim().toUpperCase() : '';
+    let discountInr = 0;
+    let deliveryFeeInr = subtotalInr >= 499 ? 0 : 45;
+
+    if (cleanCoupon === 'KHAANA10') {
+      discountInr = Math.min(150, Math.round(subtotalInr * 0.1));
+    } else if (cleanCoupon === 'SPICE50' && subtotalInr >= 299) {
+      discountInr = 50;
+    } else if (cleanCoupon === 'FREEDEL') {
+      deliveryFeeInr = 0;
+    }
+
+    const discountedSubtotal = Math.max(0, subtotalInr - discountInr);
+    const gstInr = Math.round(discountedSubtotal * 0.05);
+    const totalInr = discountedSubtotal + gstInr + deliveryFeeInr;
 
     const orderCode = generateOrderCode();
     const trackingToken = generateTrackingToken();
@@ -813,8 +826,152 @@ async function startServer() {
     const rows = db
       .prepare('SELECT id FROM orders WHERE customer_id = ? ORDER BY id DESC LIMIT 20')
       .all(req.user!.id) as { id: number }[];
-    const orders = rows.map((r) => getOrderSnapshotById(r.id)).filter(Boolean);
+    const orders = rows.map((r) => getOrderSnapshotById(r.id, true)).filter(Boolean);
     res.json({ orders });
+  });
+
+  // =========================================================================
+  // SAVED ADDRESSES ROUTES (Authenticated User Scoped)
+  // =========================================================================
+  app.get('/api/addresses', requireAuth, (req: AuthedRequest, res: Response) => {
+    const addresses = db
+      .prepare(
+        `SELECT id, label, recipient_name, phone, street_address, pincode, instructions, is_default, created_at
+         FROM user_addresses
+         WHERE user_id = ?
+         ORDER BY is_default DESC, id DESC`
+      )
+      .all(req.user!.id);
+    res.json({ addresses });
+  });
+
+  app.post('/api/addresses', requireAuth, (req: AuthedRequest, res: Response) => {
+    const { label, recipientName, phone, streetAddress, pincode, instructions, isDefault } =
+      req.body ?? {};
+
+    const cleanLabel =
+      typeof label === 'string' && label.trim().length >= 1
+        ? label.trim().slice(0, 30)
+        : 'Home';
+    const cleanName = typeof recipientName === 'string' ? recipientName.trim() : '';
+    const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+    const cleanStreet = typeof streetAddress === 'string' ? streetAddress.trim() : '';
+    const cleanPin = typeof pincode === 'string' ? pincode.trim() : '';
+    const cleanNote = typeof instructions === 'string' ? instructions.trim().slice(0, 200) : '';
+
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      res.status(400).json({ error: 'Please enter a valid recipient name.' });
+      return;
+    }
+    if (!isValidIndianPhone(cleanPhone)) {
+      res.status(400).json({ error: 'Please enter a valid 10-digit Indian mobile number.' });
+      return;
+    }
+    if (cleanStreet.length < 6 || cleanStreet.length > 240) {
+      res.status(400).json({ error: 'Please enter a complete street address.' });
+      return;
+    }
+    if (!isValidPincode(cleanPin)) {
+      res.status(400).json({ error: 'Please enter a valid 6-digit Indian pincode.' });
+      return;
+    }
+
+    const existingCount = (
+      db.prepare('SELECT COUNT(*) as cnt FROM user_addresses WHERE user_id = ?').get(req.user!.id) as {
+        cnt: number;
+      }
+    ).cnt;
+    if (existingCount >= 12) {
+      res.status(400).json({ error: 'You can save up to 12 delivery addresses.' });
+      return;
+    }
+
+    const makeDefault = Boolean(isDefault) || existingCount === 0 ? 1 : 0;
+
+    let createdId = 0;
+    const tx = db.transaction(() => {
+      if (makeDefault) {
+        db.prepare('UPDATE user_addresses SET is_default = 0 WHERE user_id = ?').run(req.user!.id);
+      }
+      const info = db
+        .prepare(
+          `INSERT INTO user_addresses (
+            user_id, label, recipient_name, phone, street_address, pincode, instructions, is_default
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          req.user!.id,
+          cleanLabel,
+          cleanName,
+          cleanPhone,
+          cleanStreet,
+          cleanPin,
+          cleanNote,
+          makeDefault
+        );
+      createdId = Number(info.lastInsertRowid);
+    });
+    tx();
+
+    const address = db
+      .prepare(
+        `SELECT id, label, recipient_name, phone, street_address, pincode, instructions, is_default, created_at
+         FROM user_addresses WHERE id = ? AND user_id = ?`
+      )
+      .get(createdId, req.user!.id);
+    res.status(201).json({ address });
+  });
+
+  app.patch('/api/addresses/:id/default', requireAuth, (req: AuthedRequest, res: Response) => {
+    const addrId = Number(req.params.id);
+    if (!Number.isInteger(addrId) || addrId <= 0) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
+    const owned = db
+      .prepare('SELECT id FROM user_addresses WHERE id = ? AND user_id = ?')
+      .get(addrId, req.user!.id);
+    if (!owned) {
+      res.status(404).json({ error: 'Address not found.' });
+      return;
+    }
+    const tx = db.transaction(() => {
+      db.prepare('UPDATE user_addresses SET is_default = 0 WHERE user_id = ?').run(req.user!.id);
+      db.prepare('UPDATE user_addresses SET is_default = 1 WHERE id = ? AND user_id = ?').run(
+        addrId,
+        req.user!.id
+      );
+    });
+    tx();
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/addresses/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    const addrId = Number(req.params.id);
+    if (!Number.isInteger(addrId) || addrId <= 0) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT id, is_default FROM user_addresses WHERE id = ? AND user_id = ?')
+      .get(addrId, req.user!.id) as { id: number; is_default: number } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Address not found.' });
+      return;
+    }
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM user_addresses WHERE id = ? AND user_id = ?').run(addrId, req.user!.id);
+      if (existing.is_default) {
+        const nextRow = db
+          .prepare('SELECT id FROM user_addresses WHERE user_id = ? ORDER BY id DESC LIMIT 1')
+          .get(req.user!.id) as { id: number } | undefined;
+        if (nextRow) {
+          db.prepare('UPDATE user_addresses SET is_default = 1 WHERE id = ?').run(nextRow.id);
+        }
+      }
+    });
+    tx();
+    res.json({ ok: true });
   });
 
   app.get('/api/orders/:orderCode', (req: Request, res: Response) => {

@@ -23,6 +23,20 @@ const openBagBtn = document.getElementById('open-bag-btn');
 const bagLabelEl = document.getElementById('topbar-bag-label');
 const navAuthBtn = document.getElementById('nav-auth-btn');
 
+let bagPulseTimer = null;
+
+function triggerBagPulse() {
+  if (!openBagBtn) return;
+  openBagBtn.classList.remove('is-bag-pulsing');
+  void openBagBtn.offsetWidth;
+  openBagBtn.classList.add('is-bag-pulsing');
+  if (bagPulseTimer) clearTimeout(bagPulseTimer);
+  bagPulseTimer = setTimeout(() => {
+    openBagBtn.classList.remove('is-bag-pulsing');
+    bagPulseTimer = null;
+  }, 540);
+}
+
 const actions = {
   navigate(hash) {
     if (window.location.hash === hash) {
@@ -39,6 +53,7 @@ const actions = {
   },
 
   updateTopbar,
+  pulseBag: triggerBagPulse,
 
   toggleDrawer(open) {
     state.drawerOpen = Boolean(open);
@@ -57,13 +72,15 @@ const actions = {
     if (result.needsConfirmation) {
       state.drawerOpen = true;
     } else {
-      showToast(`Added ${dish.name} to your bag.`);
+      showToast(`Added ${dish.name} to your cart.`);
+      triggerBagPulse();
     }
     actions.rerender();
   },
 
   updateCart(menuItemId, delta) {
     updateCartQty(menuItemId, delta);
+    if (delta > 0) triggerBagPulse();
     actions.rerender();
   },
 
@@ -106,8 +123,8 @@ function updateTopbar() {
   if (bagLabelEl) {
     bagLabelEl.textContent =
       totals.count > 0
-        ? `Bag (${totals.count}) · ${formatINR(totals.total)}`
-        : 'Bag · ₹0';
+        ? `Cart (${totals.count}) · ${formatINR(totals.total)}`
+        : 'Cart';
   }
 
   if (navAuthBtn) {
@@ -362,6 +379,7 @@ navAuthBtn?.addEventListener('click', () => {
 modalRoot?.addEventListener('click', (e) => {
   if (e.target === modalRoot) {
     clear(modalRoot);
+    modalRoot.classList.remove('is-slide-panel');
     modalRoot.hidden = true;
   }
 });
@@ -370,6 +388,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!modalRoot.hidden) {
       clear(modalRoot);
+      modalRoot.classList.remove('is-slide-panel');
       modalRoot.hidden = true;
     } else if (state.drawerOpen) {
       actions.toggleDrawer(false);

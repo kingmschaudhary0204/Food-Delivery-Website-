@@ -120,6 +120,20 @@ export function initDatabase(): void {
       processed_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS user_addresses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      label TEXT NOT NULL DEFAULT 'Home',
+      recipient_name TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      street_address TEXT NOT NULL,
+      pincode TEXT NOT NULL,
+      instructions TEXT NOT NULL DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
   `);
 
   seedRestaurantsIfEmpty();

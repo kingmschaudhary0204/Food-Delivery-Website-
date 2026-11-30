@@ -1,13 +1,19 @@
-import { el, svgEl, clear, formatINR, dietMarkerEl, showToast } from '../dom.js';
+import { el, svgEl, clear, safeImage, formatINR, showToast } from '../dom.js';
 import { api } from '../api.js';
 import {
   state,
   getCartTotals,
+  applyCouponCode,
+  clearCouponCode,
   confirmKitchenSwitch,
   cancelKitchenSwitch,
   clearCart,
   rememberOrderCode,
 } from '../store.js';
+
+let couponDraft = '';
+let couponFeedback = '';
+let couponIsError = false;
 
 export function renderCartDrawer(drawerEl, backdropEl, actions) {
   if (!state.drawerOpen) {
@@ -22,21 +28,22 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
 
   const totals = getCartTotals();
 
+  // Header: "Your cart" + pill Close button
   drawerEl.appendChild(
     el(
       'div',
-      { className: 'drawer-header' },
-      el('h2', { className: 'drawer-title', text: 'Your Food Bag' }),
+      { className: 'cart-dark-header' },
+      el('h2', { className: 'cart-dark-title', text: 'Your cart' }),
       el('button', {
         type: 'button',
-        className: 'btn-ghost btn-sm',
+        className: 'cart-pill-outline-btn',
         text: 'Close',
         onClick: () => actions.toggleDrawer(false),
       })
     )
   );
 
-  const body = el('div', { className: 'drawer-body' });
+  const body = el('div', { className: 'cart-dark-body' });
 
   // Single-Kitchen Switch Confirmation Banner
   if (state.cart.pendingSwitch) {
@@ -44,36 +51,37 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
     body.appendChild(
       el(
         'div',
-        {
-          style:
-            'padding:1rem;background:var(--surface-subtle);border:1px solid var(--border-strong);border-radius:var(--radius-md);margin-bottom:1.25rem;',
-        },
+        { className: 'cart-dark-switch-banner' },
         el('div', {
-          style: 'font-weight:700;font-size:0.9rem;margin-bottom:0.35rem;',
+          style: 'font-weight:700;font-size:0.9rem;margin-bottom:0.35rem;color:#FAF5EE;',
           text: 'Switch kitchen to add this dish?',
         }),
         el('p', {
-          className: 'form-hint',
-          style: 'margin-bottom:0.85rem;color:var(--ink-secondary);',
-          text: `Your bag currently has dishes from ${state.cart.restaurantName}. Starting an order from ${restaurant.name} (${dish.name}) will replace your current bag.`,
+          style: 'margin:0 0 0.85rem;font-size:0.82rem;color:#C4B5A7;',
+          text: `Your cart currently has dishes from ${state.cart.restaurantName}. Switching to ${restaurant.name} (${dish.name}) will replace your current cart.`,
         }),
         el(
           'div',
-          { style: 'display:flex;gap:0.5rem;' },
+          { style: 'display:flex;gap:0.5rem;flex-wrap:wrap;' },
           el('button', {
             type: 'button',
-            className: 'btn-primary btn-sm',
+            className: 'cart-checkout-pill',
+            style: 'min-height:34px;padding:0.4rem 0.95rem;width:auto;font-size:0.8rem;',
             text: `Switch to ${restaurant.name}`,
             onClick: () => {
               confirmKitchenSwitch();
-              showToast(`Bag switched to ${restaurant.name}`);
+              couponDraft = '';
+              couponFeedback = '';
+              showToast(`Cart switched to ${restaurant.name}`);
+              if (actions.pulseBag) actions.pulseBag();
               actions.rerender();
             },
           }),
           el('button', {
             type: 'button',
-            className: 'btn-secondary btn-sm',
-            text: 'Keep Current Bag',
+            className: 'cart-pill-outline-btn',
+            style: 'min-height:34px;padding:0.4rem 0.95rem;font-size:0.8rem;',
+            text: 'Keep Current Cart',
             onClick: () => {
               cancelKitchenSwitch();
               actions.rerender();
@@ -88,15 +96,16 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
     body.appendChild(
       el(
         'div',
-        { className: 'empty-state', style: 'border:none;padding:2rem 0.5rem;' },
-        el('h3', { className: 'empty-state-title', text: 'Your bag is empty' }),
+        { className: 'cart-dark-empty' },
+        el('h3', { className: 'cart-dark-empty-title', text: 'Your cart is empty' }),
         el('p', {
-          className: 'empty-state-text',
+          className: 'cart-dark-empty-text',
           text: 'Explore local regional Indian kitchens and add your favorite curries, dosas, or biryanis.',
         }),
         el('button', {
           type: 'button',
-          className: 'btn-primary',
+          className: 'cart-checkout-pill',
+          style: 'width:auto;padding:0.65rem 1.5rem;',
           text: 'Browse Kitchens',
           onClick: () => {
             actions.toggleDrawer(false);
@@ -109,20 +118,20 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
     return;
   }
 
+  // Subtle kitchen origin & clear row
   body.appendChild(
     el(
       'div',
-      {
-        style:
-          'display:flex;align-items:center;justify-content:space-between;margin-bottom:0.85rem;',
-      },
-      el('div', { style: 'font-weight:600;font-size:0.95rem;', text: state.cart.restaurantName }),
+      { className: 'cart-dark-kitchen-row' },
+      el('span', { text: state.cart.restaurantName }),
       el('button', {
         type: 'button',
-        className: 'btn-ghost btn-sm',
-        text: 'Clear Bag',
+        className: 'cart-dark-clear-btn',
+        text: 'Clear cart',
         onClick: () => {
           clearCart();
+          couponDraft = '';
+          couponFeedback = '';
           actions.rerender();
         },
       })
@@ -130,43 +139,39 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
   );
 
   for (const item of state.cart.items) {
+    const thumbSrc = item.image || state.cart.restaurantImage || '/src/assets/images/hero_indian_feast_1795974606546.jpg';
     body.appendChild(
       el(
         'div',
-        { className: 'cart-item-row' },
+        { className: 'cart-dark-item' },
         el(
           'div',
-          { style: 'min-width:0;display:flex;flex-direction:column;gap:0.2rem;' },
-          dietMarkerEl(item.isVeg),
-          el('div', { style: 'font-weight:600;font-size:0.92rem;', text: item.name }),
-          el('div', { className: 'mono form-hint', text: formatINR(item.priceInr) })
+          { className: 'cart-dark-thumb' },
+          safeImage(thumbSrc, item.name, item.name.slice(0, 2).toUpperCase())
         ),
         el(
           'div',
-          { style: 'display:flex;align-items:center;gap:0.75rem;' },
-          el(
-            'div',
-            { className: 'qty-stepper' },
-            el('button', {
-              type: 'button',
-              className: 'qty-btn',
-              'aria-label': `Decrease ${item.name}`,
-              text: '−',
-              onClick: () => actions.updateCart(item.menuItemId, -1),
-            }),
-            el('span', { className: 'qty-val', text: String(item.quantity) }),
-            el('button', {
-              type: 'button',
-              className: 'qty-btn',
-              'aria-label': `Increase ${item.name}`,
-              text: '+',
-              onClick: () => actions.updateCart(item.menuItemId, 1),
-            })
-          ),
-          el('span', {
-            className: 'mono',
-            style: 'min-width:58px;text-align:right;font-size:0.875rem;font-weight:600;',
-            text: formatINR(item.priceInr * item.quantity),
+          { className: 'cart-dark-item-info' },
+          el('div', { className: 'cart-dark-item-name', text: item.name }),
+          el('div', { className: 'cart-dark-item-price mono', text: formatINR(item.priceInr) })
+        ),
+        el(
+          'div',
+          { className: 'cart-dark-stepper', 'aria-label': `Quantity for ${item.name}` },
+          el('button', {
+            type: 'button',
+            className: 'cart-qty-circle',
+            'aria-label': `Decrease ${item.name}`,
+            text: '−',
+            onClick: () => actions.updateCart(item.menuItemId, -1),
+          }),
+          el('span', { className: 'cart-dark-qty mono', text: String(item.quantity) }),
+          el('button', {
+            type: 'button',
+            className: 'cart-qty-circle',
+            'aria-label': `Increase ${item.name}`,
+            text: '+',
+            onClick: () => actions.updateCart(item.menuItemId, 1),
           })
         )
       )
@@ -175,40 +180,116 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
 
   drawerEl.appendChild(body);
 
-  const footer = el('div', { className: 'drawer-footer' });
+  // Dark Espresso Footer: Coupon Code + Apply, Subtotal/Delivery/GST/Total, Orange Checkout Pill
+  const footer = el('div', { className: 'cart-dark-footer' });
 
-  if (totals.subtotal < 499) {
+  const couponInput = el('input', {
+    type: 'text',
+    className: 'cart-coupon-input',
+    placeholder: 'Coupon code',
+    'aria-label': 'Coupon code',
+    value: state.cart.couponCode || couponDraft,
+    onInput: (e) => {
+      couponDraft = e.target.value;
+    },
+  });
+
+  const couponForm = el(
+    'form',
+    {
+      className: 'cart-coupon-row',
+      onSubmit: (e) => {
+        e.preventDefault();
+        const code = couponInput.value.trim();
+        if (!code) {
+          clearCouponCode();
+          couponDraft = '';
+          couponFeedback = '';
+          couponIsError = false;
+          actions.rerender();
+          return;
+        }
+        const res = applyCouponCode(code);
+        couponIsError = !res.valid;
+        couponFeedback = res.message;
+        if (res.valid) {
+          couponDraft = res.code;
+          showToast(res.message);
+        }
+        actions.rerender();
+      },
+    },
+    couponInput,
+    el('button', {
+      type: 'submit',
+      className: 'cart-pill-outline-btn',
+      text: state.cart.couponCode ? 'Applied' : 'Apply',
+    })
+  );
+
+  footer.appendChild(couponForm);
+
+  if (couponFeedback) {
     footer.appendChild(
-      el('div', {
-        className: 'free-delivery-note',
-        text: `Add ${formatINR(499 - totals.subtotal)} more to unlock free delivery`,
-      })
-    );
-  } else {
-    footer.appendChild(
-      el('div', {
-        className: 'free-delivery-note',
-        text: 'Free delivery unlocked on this order',
-      })
+      el(
+        'div',
+        { className: `cart-coupon-feedback ${couponIsError ? 'is-error' : 'is-ok'}` },
+        el('span', { text: couponFeedback }),
+        state.cart.couponCode
+          ? el('button', {
+              type: 'button',
+              className: 'cart-dark-clear-btn',
+              text: 'Remove',
+              onClick: () => {
+                clearCouponCode();
+                couponDraft = '';
+                couponFeedback = '';
+                couponIsError = false;
+                actions.rerender();
+              },
+            })
+          : null
+      )
     );
   }
 
   footer.appendChild(
     el(
       'div',
-      { className: 'bill-rows' },
-      el('div', { className: 'bill-row' }, el('span', { text: 'Item Subtotal' }), el('span', { className: 'mono', text: formatINR(totals.subtotal) })),
-      el('div', { className: 'bill-row' }, el('span', { text: 'GST (5%)' }), el('span', { className: 'mono', text: formatINR(totals.gst) })),
+      { className: 'cart-dark-bills' },
       el(
         'div',
-        { className: 'bill-row' },
-        el('span', { text: 'Delivery Fee' }),
-        el('span', { className: 'mono', text: totals.deliveryFee === 0 ? 'FREE' : formatINR(totals.deliveryFee) })
+        { className: 'cart-dark-bill-row' },
+        el('span', { text: 'Subtotal' }),
+        el('span', { className: 'mono', text: formatINR(totals.subtotal) })
       ),
       el(
         'div',
-        { className: 'bill-row is-total' },
-        el('span', { text: 'To Pay' }),
+        { className: 'cart-dark-bill-row' },
+        el('span', { text: 'Delivery' }),
+        el('span', {
+          className: 'mono',
+          text: totals.deliveryFee === 0 ? 'FREE' : formatINR(totals.deliveryFee),
+        })
+      ),
+      el(
+        'div',
+        { className: 'cart-dark-bill-row' },
+        el('span', { text: 'GST 5%' }),
+        el('span', { className: 'mono', text: formatINR(totals.gst) })
+      ),
+      totals.discount > 0
+        ? el(
+            'div',
+            { className: 'cart-dark-bill-row is-discount' },
+            el('span', { text: `Coupon (${totals.couponCode})` }),
+            el('span', { className: 'mono', text: `−${formatINR(totals.discount)}` })
+          )
+        : null,
+      el(
+        'div',
+        { className: 'cart-dark-bill-row is-total' },
+        el('span', { text: 'Total' }),
         el('span', { className: 'mono', text: formatINR(totals.total) })
       )
     )
@@ -217,9 +298,8 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
   footer.appendChild(
     el('button', {
       type: 'button',
-      className: 'btn-primary',
-      style: 'width:100%;',
-      text: `Checkout & Pay ${formatINR(totals.total)}`,
+      className: 'cart-checkout-pill',
+      text: 'Checkout',
       onClick: () => {
         actions.toggleDrawer(false);
         actions.openCheckout();
@@ -278,6 +358,8 @@ export function openCheckoutModal(modalRoot, actions) {
   let qrVerified = false;
   let submitting = false;
   let errorMsg = '';
+  let savedAddresses = [];
+  let selectedAddressId = null;
 
   const formValues = {
     customerName: state.user?.name || '',
@@ -292,13 +374,40 @@ export function openCheckoutModal(modalRoot, actions) {
     cardCvv: '',
   };
 
+  function applySavedAddress(addr) {
+    selectedAddressId = addr.id;
+    formValues.customerName = addr.recipient_name;
+    formValues.customerPhone = addr.phone;
+    formValues.deliveryAddress = addr.street_address;
+    formValues.pincode = addr.pincode;
+    formValues.instructions = addr.instructions || '';
+  }
+
   function closeModal() {
     clear(modalRoot);
+    modalRoot.classList.remove('is-slide-panel');
     modalRoot.hidden = true;
+  }
+
+  if (state.user) {
+    api
+      .getAddresses()
+      .then((res) => {
+        savedAddresses = res.addresses || [];
+        if (savedAddresses.length > 0) {
+          const def = savedAddresses.find((a) => a.is_default) || savedAddresses[0];
+          applySavedAddress(def);
+          render();
+        }
+      })
+      .catch(() => {
+        savedAddresses = [];
+      });
   }
 
   function render() {
     clear(modalRoot);
+    modalRoot.classList.remove('is-slide-panel');
     modalRoot.hidden = false;
 
     const dialog = el('div', {
@@ -348,6 +457,7 @@ export function openCheckoutModal(modalRoot, actions) {
         try {
           const payload = {
             restaurantId: state.cart.restaurantId,
+            couponCode: state.cart.couponCode || undefined,
             items: state.cart.items.map((i) => ({
               menuItemId: i.menuItemId,
               quantity: i.quantity,
@@ -397,6 +507,27 @@ export function openCheckoutModal(modalRoot, actions) {
         text: '1. Delivery Address',
       })
     );
+
+    if (savedAddresses.length > 0) {
+      form.appendChild(
+        el(
+          'div',
+          { className: 'saved-addr-picker' },
+          el('span', { className: 'form-hint', text: 'Saved:' }),
+          savedAddresses.map((addr) =>
+            el('button', {
+              type: 'button',
+              className: selectedAddressId === addr.id ? 'btn-primary btn-sm' : 'btn-secondary btn-sm',
+              text: `${addr.label} (${addr.pincode})`,
+              onClick: () => {
+                applySavedAddress(addr);
+                render();
+              },
+            })
+          )
+        )
+      );
+    }
 
     const addressGrid = el(
       'div',
@@ -694,6 +825,9 @@ export function openCheckoutModal(modalRoot, actions) {
           'div',
           { className: 'bill-rows' },
           el('div', { className: 'bill-row' }, el('span', { text: 'Item Subtotal' }), el('span', { className: 'mono', text: formatINR(totals.subtotal) })),
+          totals.discount > 0
+            ? el('div', { className: 'bill-row', style: 'color:var(--veg);' }, el('span', { text: `Coupon (${totals.couponCode})` }), el('span', { className: 'mono', text: `−${formatINR(totals.discount)}` }))
+            : null,
           el('div', { className: 'bill-row' }, el('span', { text: 'GST (5%)' }), el('span', { className: 'mono', text: formatINR(totals.gst) })),
           el(
             'div',

@@ -78,6 +78,20 @@ export const api = {
     return request('/api/orders/my');
   },
 
+  // User Saved Addresses
+  getAddresses() {
+    return request('/api/addresses');
+  },
+  createAddress(payload) {
+    return request('/api/addresses', { method: 'POST', body: payload });
+  },
+  setDefaultAddress(id) {
+    return request(`/api/addresses/${encodeURIComponent(id)}/default`, { method: 'PATCH' });
+  },
+  deleteAddress(id) {
+    return request(`/api/addresses/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
   // Partner Kitchen (Owner)
   getOwnerRestaurants() {
     return request('/api/owner/restaurants');
