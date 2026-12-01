@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
 import path from 'path';
@@ -21,6 +22,10 @@ import {
   buildStreetRoute,
   interpolateRoute,
   deriveDestinationCoords,
+  getKitchenLatLng,
+  deriveDestinationLatLng,
+  buildGeoRoute,
+  interpolateGeoRoute,
 } from './server/security.ts';
 
 initDatabase();
@@ -127,7 +132,7 @@ function maskPhone(phone: string): string {
 function getOrderSnapshotById(orderId: number, includeFullContact = false) {
   const order = db
     .prepare(
-      `SELECT o.*, r.name AS restaurant_name, r.cuisine AS restaurant_cuisine,
+      `SELECT o.*, r.name AS restaurant_name, r.slug AS restaurant_slug, r.cuisine AS restaurant_cuisine,
               r.city_area AS restaurant_area, r.map_x AS kitchen_x, r.map_y AS kitchen_y,
               p.method AS payment_method, p.status AS payment_status,
               p.reference_code AS payment_reference, p.masked_detail AS payment_masked_detail
@@ -161,6 +166,20 @@ function getOrderSnapshotById(orderId: number, includeFullContact = false) {
         : 0;
   const riderPos = interpolateRoute(route, progress);
 
+  const kitchenLatLng = getKitchenLatLng(
+    String(order.restaurant_slug || ''),
+    String(order.restaurant_area || ''),
+    Number(order.kitchen_x),
+    Number(order.kitchen_y)
+  );
+  const destLatLng = deriveDestinationLatLng(
+    String(order.delivery_address || ''),
+    String(order.pincode || ''),
+    kitchenLatLng
+  );
+  const routeLatLng = buildGeoRoute(kitchenLatLng, destLatLng);
+  const riderLatLng = interpolateGeoRoute(routeLatLng, progress);
+
   return {
     id: order.id,
     orderCode: order.order_code,
@@ -180,6 +199,10 @@ function getOrderSnapshotById(orderId: number, includeFullContact = false) {
     totalInr: order.total_inr,
     kitchenCoords: { x: order.kitchen_x, y: order.kitchen_y },
     destCoords: { x: order.dest_x, y: order.dest_y },
+    kitchenLatLng,
+    destLatLng,
+    routeLatLng,
+    riderLatLng,
     route,
     routeProgress: progress,
     riderPosition: riderPos,
@@ -260,9 +283,12 @@ function startServerDispatchTracking(orderId: number) {
     if (snap) {
       broadcastToOrder(snap.orderCode, 'rider:location_updated', {
         orderCode: snap.orderCode,
+        status: snap.status,
         routeProgress: snap.routeProgress,
         riderPosition: snap.riderPosition,
+        riderLatLng: snap.riderLatLng,
         etaMins: snap.etaMins,
+        updatedAt: new Date().toISOString(),
       });
     }
   }, 1500);
@@ -284,20 +310,10 @@ function resolveUserFromToken(token: string | undefined): AuthUser | null {
   return row ?? null;
 }
 
-function optionalAuth(req: AuthedRequest, _res: Response, next: NextFunction) {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const user = resolveUserFromToken(token);
-    if (user) req.user = user;
-  }
-  next();
-}
-
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    res.status(401).json({ error: 'Please sign in or create an account to continue.' });
     return;
   }
   const token = authHeader.slice(7).trim();
@@ -329,6 +345,17 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // Public client configuration for Google Maps JS API (never exposes GEMINI_API_KEY)
+  app.get('/api/config/maps', (_req: Request, res: Response) => {
+    const apiKey =
+      process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
+    res.json({ apiKey });
   });
 
   // =========================================================================
@@ -564,9 +591,9 @@ async function startServer() {
   });
 
   // =========================================================================
-  // ORDER & SECURE PAYMENT ROUTES
+  // ORDER & SECURE PAYMENT ROUTES (Sign-In Required)
   // =========================================================================
-  app.post('/api/orders', optionalAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/orders', requireAuth, (req: AuthedRequest, res: Response) => {
     const {
       restaurantId,
       items,
@@ -774,7 +801,7 @@ async function startServer() {
         .run(
           orderCode,
           trackingToken,
-          req.user?.id ?? null,
+          req.user!.id,
           rId,
           cleanName,
           cleanPhone,
@@ -985,6 +1012,43 @@ async function startServer() {
       res.status(404).json({ error: `Order ${code} was not found. Double-check your order code.` });
       return;
     }
+    res.json({ order: snapshot });
+  });
+
+  // Allow diners to start live rider dispatch tracking for placed/preparing orders directly from Track Order
+  app.post('/api/orders/:orderCode/dispatch-live', (req: Request, res: Response) => {
+    const code = typeof req.params.orderCode === 'string' ? req.params.orderCode.trim() : '';
+    if (!code || code.length > 24 || !/^KX-[A-Z0-9]+$/i.test(code)) {
+      res.status(400).json({ error: 'Invalid order code.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT id, status FROM orders WHERE UPPER(order_code) = UPPER(?)')
+      .get(code) as { id: number; status: string } | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: `Order ${code} was not found.` });
+      return;
+    }
+
+    if (row.status === 'placed' || row.status === 'accepted' || row.status === 'preparing') {
+      const rider = RIDERS[row.id % RIDERS.length];
+      db.prepare(
+        `UPDATE orders
+         SET status = 'out_for_delivery', rider_name = ?, rider_phone = ?,
+             route_progress = 0.05, eta_mins = 16, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(rider.name, rider.phone, row.id);
+      startServerDispatchTracking(row.id);
+    }
+
+    const snapshot = getOrderSnapshotById(row.id);
+    if (snapshot) {
+      broadcastToOrder(snapshot.orderCode, 'order:status_updated', snapshot);
+      broadcastToRestaurant(snapshot.restaurantId, 'order:status_updated', snapshot);
+    }
+
     res.json({ order: snapshot });
   });
 
@@ -1401,12 +1465,22 @@ async function startServer() {
   // =========================================================================
   // VITE MIDDLEWARE (DEV) OR STATIC BUILD SERVING (PROD)
   // =========================================================================
+  let viteServerPromise: ReturnType<typeof createViteServer> | null = null;
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
+    // Initialize Vite concurrently so port 3000 opens immediately and HMR port 24678 never conflicts
+    viteServerPromise = createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      viteServerPromise!
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
@@ -1416,12 +1490,30 @@ async function startServer() {
   }
 
   // =========================================================================
-  // HTTP SERVER + REAL-TIME WEBSOCKET HUB (PORT 3000)
+  // HTTP SERVER + REAL-TIME ORDER TRACKING WEBSOCKET HUB (/ws)
   // =========================================================================
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const orderWss = new WebSocketServer({ noServer: true });
 
-  wss.on('connection', (ws: WebSocket) => {
+  server.on('upgrade', (request, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === '/ws') {
+      orderWss.handleUpgrade(request, socket, head, (ws) => {
+        orderWss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  orderWss.on('connection', (ws: WebSocket) => {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
@@ -1443,6 +1535,57 @@ async function startServer() {
             if (owns) {
               addToRoom(restaurantRooms, rId, ws);
               ws.send(JSON.stringify({ event: 'restaurant:subscribed', payload: { restaurantId: rId } }));
+            }
+          }
+        } else if (
+          msg.type === 'rider:update_coordinates' &&
+          typeof msg.orderCode === 'string' &&
+          typeof msg.token === 'string'
+        ) {
+          // Authenticated owner can push real GPS coordinates for an active delivery order
+          const user = resolveUserFromToken(msg.token);
+          const lat = Number(msg.lat);
+          const lng = Number(msg.lng);
+          if (
+            user &&
+            user.role === 'owner' &&
+            Number.isFinite(lat) &&
+            Number.isFinite(lng) &&
+            lat >= -90 &&
+            lat <= 90 &&
+            lng >= -180 &&
+            lng <= 180
+          ) {
+            const code = msg.orderCode.trim().toUpperCase();
+            const ownedOrder = db
+              .prepare(
+                `SELECT o.id, o.order_code, o.status, o.route_progress, o.eta_mins
+                 FROM orders o
+                 JOIN restaurants r ON r.id = o.restaurant_id
+                 WHERE UPPER(o.order_code) = UPPER(?) AND r.owner_id = ?`
+              )
+              .get(code, user.id) as
+              | { id: number; order_code: string; status: string; route_progress: number; eta_mins: number }
+              | undefined;
+            if (ownedOrder && ownedOrder.status === 'out_for_delivery') {
+              const heading = Number.isFinite(Number(msg.heading)) ? Number(msg.heading) : 0;
+              const nextProgress =
+                Number.isFinite(Number(msg.routeProgress))
+                  ? Math.max(0, Math.min(1, Number(msg.routeProgress)))
+                  : ownedOrder.route_progress;
+              const nextEta =
+                Number.isFinite(Number(msg.etaMins))
+                  ? Math.max(0, Math.round(Number(msg.etaMins)))
+                  : ownedOrder.eta_mins;
+              broadcastToOrder(ownedOrder.order_code, 'rider:location_updated', {
+                orderCode: ownedOrder.order_code,
+                status: ownedOrder.status,
+                source: 'gps',
+                routeProgress: nextProgress,
+                riderLatLng: { lat, lng, heading },
+                etaMins: nextEta,
+                updatedAt: new Date().toISOString(),
+              });
             }
           }
         }
@@ -1468,6 +1611,22 @@ async function startServer() {
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`KhaanaX server listening on http://localhost:${PORT}`);
   });
+
+  const shutdown = () => {
+    for (const timer of activeDispatchTimers.values()) {
+      clearInterval(timer);
+    }
+    activeDispatchTimers.clear();
+    orderWss.close();
+    if (viteServerPromise) {
+      viteServerPromise.then((v) => v.close()).catch(() => {});
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

@@ -210,3 +210,149 @@ export function deriveDestinationCoords(
   }
   return candidateZones[startIdx];
 }
+
+export interface LatLng {
+  lat: number;
+  lng: number;
+}
+
+const BENGALURU_KITCHEN_COORDS: Record<string, LatLng> = {
+  'saffron-and-clay': { lat: 12.9784, lng: 77.6408 }, // Indiranagar 100ft Rd
+  'dakshin-tiffin-house': { lat: 12.9299, lng: 77.5838 }, // Jayanagar 4th Block
+  'nizams-dum-biryani': { lat: 12.9352, lng: 77.6245 }, // Koramangala 5th Block
+  'bombay-chaat-atelier': { lat: 12.9718, lng: 77.5993 }, // Lavelle Road
+  'malabar-coast-kitchen': { lat: 12.9121, lng: 77.6446 }, // HSR Layout Sector 2
+};
+
+const BENGALURU_DELIVERY_ZONES: LatLng[] = [
+  { lat: 12.9611, lng: 77.6387 }, // Domlur
+  { lat: 12.9817, lng: 77.6212 }, // Ulsoor
+  { lat: 12.9756, lng: 77.6066 }, // MG Road / Church Street
+  { lat: 12.9569, lng: 77.5921 }, // Richmond Town
+  { lat: 12.9279, lng: 77.6271 }, // Koramangala 4th Block
+  { lat: 12.9166, lng: 77.6101 }, // BTM Layout 2nd Stage
+  { lat: 12.9416, lng: 77.5655 }, // Basavanagudi
+  { lat: 12.9916, lng: 77.5712 }, // Malleshwaram
+  { lat: 12.9698, lng: 77.6512 }, // HAL 2nd Stage
+  { lat: 12.9225, lng: 77.6476 }, // Agara / HSR North
+];
+
+export function getKitchenLatLng(
+  slug: string,
+  cityArea: string,
+  mapX: number,
+  mapY: number
+): LatLng {
+  if (slug && BENGALURU_KITCHEN_COORDS[slug]) {
+    return BENGALURU_KITCHEN_COORDS[slug];
+  }
+  const lower = (cityArea || '').toLowerCase();
+  if (lower.includes('indiranagar')) return BENGALURU_KITCHEN_COORDS['saffron-and-clay'];
+  if (lower.includes('jayanagar')) return BENGALURU_KITCHEN_COORDS['dakshin-tiffin-house'];
+  if (lower.includes('koramangala')) return BENGALURU_KITCHEN_COORDS['nizams-dum-biryani'];
+  if (lower.includes('lavelle') || lower.includes('mg road')) {
+    return BENGALURU_KITCHEN_COORDS['bombay-chaat-atelier'];
+  }
+  if (lower.includes('hsr')) return BENGALURU_KITCHEN_COORDS['malabar-coast-kitchen'];
+
+  // Deterministic projection inside central Bengaluru for custom partner kitchens
+  const lat = 12.995 - (Math.max(0, Math.min(520, mapY)) / 520) * 0.085;
+  const lng = 77.56 + (Math.max(0, Math.min(800, mapX)) / 800) * 0.1;
+  return {
+    lat: Number(lat.toFixed(6)),
+    lng: Number(lng.toFixed(6)),
+  };
+}
+
+function approxKm(a: LatLng, b: LatLng): number {
+  const dLat = (b.lat - a.lat) * 111;
+  const dLng = (b.lng - a.lng) * 108;
+  return Math.hypot(dLat, dLng);
+}
+
+/**
+ * Deterministically maps an Indian pincode + address string to a real Bengaluru
+ * delivery LatLng roughly 1.8km - 5km from the kitchen so Routes API renders a vivid route.
+ */
+export function deriveDestinationLatLng(
+  address: string,
+  pincode: string,
+  kitchen: LatLng
+): LatLng {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`geo:${pincode.trim()}:${address.trim().toLowerCase()}`)
+    .digest();
+
+  const startIdx = hash[0] % BENGALURU_DELIVERY_ZONES.length;
+  for (let i = 0; i < BENGALURU_DELIVERY_ZONES.length; i++) {
+    const candidate = BENGALURU_DELIVERY_ZONES[(startIdx + i) % BENGALURU_DELIVERY_ZONES.length];
+    const dist = approxKm(kitchen, candidate);
+    if (dist >= 1.6 && dist <= 5.5) {
+      // Tiny deterministic street-level offset (+/- 0.002 deg)
+      const jitterLat = ((hash[1] / 255) - 0.5) * 0.004;
+      const jitterLng = ((hash[2] / 255) - 0.5) * 0.004;
+      return {
+        lat: Number((candidate.lat + jitterLat).toFixed(6)),
+        lng: Number((candidate.lng + jitterLng).toFixed(6)),
+      };
+    }
+  }
+  const fallback = BENGALURU_DELIVERY_ZONES[startIdx];
+  return { lat: fallback.lat, lng: fallback.lng };
+}
+
+export function buildGeoRoute(origin: LatLng, destination: LatLng): LatLng[] {
+  const mid1: LatLng = {
+    lat: Number((origin.lat + (destination.lat - origin.lat) * 0.35).toFixed(6)),
+    lng: Number((origin.lng + (destination.lng - origin.lng) * 0.2).toFixed(6)),
+  };
+  const mid2: LatLng = {
+    lat: Number((origin.lat + (destination.lat - origin.lat) * 0.7).toFixed(6)),
+    lng: Number((origin.lng + (destination.lng - origin.lng) * 0.78).toFixed(6)),
+  };
+  return [origin, mid1, mid2, destination];
+}
+
+export function interpolateGeoRoute(
+  points: LatLng[],
+  progress: number
+): { lat: number; lng: number; heading: number } {
+  if (points.length === 0) return { lat: 12.9716, lng: 77.5946, heading: 0 };
+  if (points.length === 1) return { lat: points[0].lat, lng: points[0].lng, heading: 0 };
+
+  const clamped = Math.max(0, Math.min(1, progress));
+  const segLengths: number[] = [];
+  let totalLen = 0;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const len = Math.hypot(points[i + 1].lat - points[i].lat, points[i + 1].lng - points[i].lng);
+    segLengths.push(len);
+    totalLen += len;
+  }
+
+  if (totalLen === 0) return { lat: points[0].lat, lng: points[0].lng, heading: 0 };
+
+  let targetDist = clamped * totalLen;
+  for (let i = 0; i < segLengths.length; i++) {
+    const len = segLengths[i];
+    if (targetDist <= len || i === segLengths.length - 1) {
+      const ratio = len > 0 ? targetDist / len : 0;
+      const p1 = points[i];
+      const p2 = points[i + 1];
+      const lat = p1.lat + (p2.lat - p1.lat) * ratio;
+      const lng = p1.lng + (p2.lng - p1.lng) * ratio;
+      const heading =
+        (Math.atan2(p2.lng - p1.lng, p2.lat - p1.lat) * 180) / Math.PI;
+      return {
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        heading: Math.round((heading + 360) % 360),
+      };
+    }
+    targetDist -= len;
+  }
+
+  const last = points[points.length - 1];
+  return { lat: last.lat, lng: last.lng, heading: 0 };
+}

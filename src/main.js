@@ -11,9 +11,33 @@ import {
 import { renderStorefront } from './js/views/storefront.js';
 import { renderRestaurantView } from './js/views/restaurant.js';
 import { renderCartDrawer, openCheckoutModal } from './js/views/cartCheckout.js';
-import { renderTrackingView, patchLiveRiderPosition } from './js/views/tracking.js';
+import {
+  renderTrackingView,
+  updateLiveDeliveryMapFromSocket,
+  teardownTrackingMap,
+} from './js/views/tracking.js';
 import { renderPartnerView } from './js/views/partner.js';
 import { openAuthModal } from './js/views/authModal.js';
+
+// =========================================================================
+// Google Maps Platform Demo Key Quota Defense (Tier 1: Global Interception)
+// =========================================================================
+function dispatchQuotaExceeded() {
+  window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+}
+
+window.gm_authFailure = () => {
+  dispatchQuotaExceeded();
+};
+
+const _origConsoleError = console.error;
+console.error = (...args) => {
+  const joined = args.map((a) => (typeof a === 'string' ? a : a?.message || '')).join(' ');
+  if (/OverQuotaMapError|QuotaExceededError|OVER_QUERY_LIMIT/i.test(joined)) {
+    dispatchQuotaExceeded();
+  }
+  return _origConsoleError.apply(console, args);
+};
 
 const appMain = document.getElementById('app-main');
 const cartDrawer = document.getElementById('cart-drawer');
@@ -22,6 +46,16 @@ const modalRoot = document.getElementById('modal-root');
 const openBagBtn = document.getElementById('open-bag-btn');
 const bagLabelEl = document.getElementById('topbar-bag-label');
 const navAuthBtn = document.getElementById('nav-auth-btn');
+const quotaBanner = document.getElementById('gmp-quota-banner');
+const quotaDismissBtn = document.getElementById('gmp-quota-dismiss');
+
+window.addEventListener('gmp-quota-exceeded', () => {
+  if (quotaBanner) quotaBanner.hidden = false;
+});
+
+quotaDismissBtn?.addEventListener('click', () => {
+  if (quotaBanner) quotaBanner.hidden = true;
+});
 
 let bagPulseTimer = null;
 
@@ -85,11 +119,25 @@ const actions = {
   },
 
   openCheckout() {
+    if (!state.user) {
+      showToast('Please sign in or create an account to place your order.');
+      actions.openAuth('login', 'customer', {
+        reason: 'checkout',
+        onSuccess: () => {
+          openCheckoutModal(modalRoot, actions);
+        },
+      });
+      return;
+    }
     openCheckoutModal(modalRoot, actions);
   },
 
-  openAuth(mode = 'login', role = 'customer') {
-    openAuthModal(modalRoot, mode, role, actions);
+  openAuth(mode = 'login', role = 'customer', options = {}) {
+    if (state.drawerOpen) {
+      state.drawerOpen = false;
+      renderCartDrawer(cartDrawer, drawerBackdrop, actions);
+    }
+    openAuthModal(modalRoot, mode, role, actions, options);
   },
 
   async logout() {
@@ -142,6 +190,9 @@ function updateTopbar() {
 }
 
 function renderActiveView() {
+  if (state.route.view !== 'track') {
+    teardownTrackingMap();
+  }
   switch (state.route.view) {
     case 'restaurant':
       renderRestaurantView(appMain, actions);
@@ -263,6 +314,9 @@ function parseHash() {
   if (head === 'partner') {
     return { view: 'partner', param: null };
   }
+  if (head === 'login' || head === 'signup' || head === 'register') {
+    return { view: 'home', param: null, authMode: head === 'login' ? 'login' : 'register' };
+  }
   return { view: 'home', param: null };
 }
 
@@ -273,6 +327,9 @@ function handleRouteChange() {
 
   if (state.route.view === 'home') {
     refreshRestaurants();
+    if (state.route.authMode) {
+      actions.openAuth(state.route.authMode, 'customer');
+    }
   } else if (state.route.view === 'restaurant' && state.route.param) {
     loadRestaurantDetail(state.route.param);
   } else if (state.route.view === 'track') {
@@ -324,9 +381,12 @@ socket.onMessage((msg) => {
     if (payload && state.trackedOrder && payload.orderCode === state.trackedOrder.orderCode) {
       state.trackedOrder.routeProgress = payload.routeProgress;
       state.trackedOrder.riderPosition = payload.riderPosition;
+      if (payload.riderLatLng) {
+        state.trackedOrder.riderLatLng = payload.riderLatLng;
+      }
       state.trackedOrder.etaMins = payload.etaMins;
       if (state.route.view === 'track') {
-        patchLiveRiderPosition(payload);
+        updateLiveDeliveryMapFromSocket(payload);
       }
     }
   } else if (event === 'order:created') {
@@ -357,7 +417,7 @@ socket.onStatusChange((connected) => {
   badge.classList.toggle('is-offline', !connected);
   const textSpan = badge.querySelector('span:last-child');
   if (textSpan) {
-    textSpan.textContent = connected ? 'Live WebSocket Connected' : 'Reconnecting...';
+    textSpan.textContent = connected ? 'Live Tracking Active' : 'Reconnecting...';
   }
 });
 

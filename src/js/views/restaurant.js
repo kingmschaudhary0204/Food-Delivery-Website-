@@ -353,7 +353,9 @@ function renderSideBagPanel(restaurant, actions) {
       type: 'button',
       className: 'btn-primary',
       style: 'width:100%;',
-      text: `Proceed to Checkout · ${formatINR(totals.total)}`,
+      text: state.user
+        ? `Proceed to Checkout · ${formatINR(totals.total)}`
+        : `Sign In to Checkout · ${formatINR(totals.total)}`,
       onClick: () => actions.openCheckout(),
     })
   );

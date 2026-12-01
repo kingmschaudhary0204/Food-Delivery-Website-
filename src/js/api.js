@@ -77,6 +77,11 @@ export const api = {
   getMyOrders() {
     return request('/api/orders/my');
   },
+  dispatchOrderLive(orderCode) {
+    return request(`/api/orders/${encodeURIComponent(orderCode)}/dispatch-live`, {
+      method: 'POST',
+    });
+  },
 
   // User Saved Addresses
   getAddresses() {

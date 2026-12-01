@@ -1,10 +1,159 @@
-import { el, svgEl, clear, formatINR, formatClock, ORDER_STATUS_META } from '../dom.js';
+import { el, clear, formatINR, formatClock, showToast, ORDER_STATUS_META } from '../dom.js';
 import { state } from '../store.js';
 import { socket } from '../ws.js';
+import { api } from '../api.js';
+import {
+  loadGoogleMapsLibraries,
+  reportQuotaErrorIfApplicable,
+  MAPS_ATTRIBUTION_IDS,
+} from '../mapsLoader.js';
 
 const STATUS_STEPS = ['placed', 'accepted', 'preparing', 'out_for_delivery', 'delivered'];
 
+const activeMapState = {
+  renderSeq: 0,
+  orderCode: null,
+  map: null,
+  trafficLayer: null,
+  trafficVisible: false,
+  followRider: true,
+  riderMarker: null,
+  riderPinEl: null,
+  riderArrowEl: null,
+  completedLine: null,
+  plannedLine: null,
+  roadPath: [],
+  routeDistanceMeters: null,
+  bounds: null,
+  currentRiderPos: null,
+  animFrameId: null,
+  pendingSocketUpdate: null,
+};
+
+function cancelRiderAnimation() {
+  if (activeMapState.animFrameId !== null) {
+    cancelAnimationFrame(activeMapState.animFrameId);
+    activeMapState.animFrameId = null;
+  }
+}
+
+export function teardownTrackingMap() {
+  activeMapState.renderSeq += 1;
+  cancelRiderAnimation();
+  if (activeMapState.trafficLayer) {
+    activeMapState.trafficLayer.setMap(null);
+    activeMapState.trafficLayer = null;
+  }
+  if (activeMapState.completedLine) {
+    activeMapState.completedLine.setMap(null);
+    activeMapState.completedLine = null;
+  }
+  if (activeMapState.plannedLine) {
+    activeMapState.plannedLine.setMap(null);
+    activeMapState.plannedLine = null;
+  }
+  if (activeMapState.riderMarker) {
+    activeMapState.riderMarker.map = null;
+    activeMapState.riderMarker = null;
+  }
+  activeMapState.map = null;
+  activeMapState.riderPinEl = null;
+  activeMapState.riderArrowEl = null;
+  activeMapState.roadPath = [];
+  activeMapState.orderCode = null;
+  activeMapState.bounds = null;
+  activeMapState.currentRiderPos = null;
+  activeMapState.pendingSocketUpdate = null;
+}
+
+function normalizeLatLng(pt) {
+  if (!pt) return null;
+  const lat = typeof pt.lat === 'function' ? pt.lat() : Number(pt.lat);
+  const lng = typeof pt.lng === 'function' ? pt.lng() : Number(pt.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+function interpolateLatLngPath(path, progress) {
+  if (!Array.isArray(path) || path.length === 0) return null;
+  if (path.length === 1) return { point: path[0], completedPath: [path[0]] };
+
+  const clamped = Math.max(0, Math.min(1, Number(progress) || 0));
+  const segLengths = [];
+  let totalLen = 0;
+
+  for (let i = 0; i < path.length - 1; i++) {
+    const len = Math.hypot(path[i + 1].lat - path[i].lat, path[i + 1].lng - path[i].lng);
+    segLengths.push(len);
+    totalLen += len;
+  }
+
+  if (totalLen === 0) return { point: path[0], completedPath: [path[0]] };
+
+  let targetDist = clamped * totalLen;
+  const completedPath = [path[0]];
+
+  for (let i = 0; i < segLengths.length; i++) {
+    const len = segLengths[i];
+    if (targetDist <= len || i === segLengths.length - 1) {
+      const ratio = len > 0 ? targetDist / len : 0;
+      const p1 = path[i];
+      const p2 = path[i + 1];
+      const current = {
+        lat: p1.lat + (p2.lat - p1.lat) * ratio,
+        lng: p1.lng + (p2.lng - p1.lng) * ratio,
+      };
+      completedPath.push(current);
+      return { point: current, completedPath };
+    }
+    completedPath.push(path[i + 1]);
+    targetDist -= len;
+  }
+
+  return { point: path[path.length - 1], completedPath: [...path] };
+}
+
+function buildMarkerPin(kind, labelText) {
+  const wrap = el('div', { className: `gmp-pin gmp-pin-${kind}` });
+  const badge = el('span', { className: 'gmp-pin-badge' });
+  if (kind === 'rider') {
+    const arrow = el('span', { className: 'gmp-rider-arrow', text: '▲' });
+    badge.appendChild(arrow);
+    wrap.dataset.hasArrow = 'true';
+  } else {
+    badge.textContent = kind === 'kitchen' ? 'K' : 'H';
+  }
+  const label = el('span', { className: 'gmp-pin-label', text: labelText });
+  wrap.appendChild(badge);
+  wrap.appendChild(label);
+  return wrap;
+}
+
+function computeHeadingDegrees(from, to) {
+  if (!from || !to) return 0;
+  const dLat = to.lat - from.lat;
+  const dLng = to.lng - from.lng;
+  if (Math.hypot(dLat, dLng) < 1e-7) return null;
+  const rad = Math.atan2(dLng, dLat);
+  return Math.round(((rad * 180) / Math.PI + 360) % 360);
+}
+
+function formatCoordsLabel(pos) {
+  if (!pos || !Number.isFinite(pos.lat) || !Number.isFinite(pos.lng)) return '';
+  const latDir = pos.lat >= 0 ? 'N' : 'S';
+  const lngDir = pos.lng >= 0 ? 'E' : 'W';
+  return `${Math.abs(pos.lat).toFixed(4)}°${latDir}, ${Math.abs(pos.lng).toFixed(4)}°${lngDir}`;
+}
+
+function formatDistanceText(meters, progress) {
+  if (!Number.isFinite(meters) || meters <= 0) return '';
+  const remainingKm = Math.max(0, (meters * (1 - Math.max(0, Math.min(1, progress)))) / 1000);
+  if (remainingKm < 0.15) return 'Arriving now';
+  return `${remainingKm.toFixed(1)} km away`;
+}
+
 export function renderTrackingView(container, actions) {
+  teardownTrackingMap();
   clear(container);
   const page = el('div', { className: 'page-container' });
 
@@ -15,19 +164,21 @@ export function renderTrackingView(container, actions) {
       el(
         'div',
         {},
-        el('p', { className: 'section-kicker', text: 'Real-Time Delivery Map' }),
+        el('p', { className: 'section-kicker', text: 'Real-Time Google Maps Tracking' }),
         el('h1', { className: 'section-title', text: 'Track your KhaanaX order live' })
       ),
       state.recentOrderCodes.length > 0
         ? el(
             'div',
-            { style: 'display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;' },
+            { className: 'tracking-recent-bar' },
             el('span', { className: 'form-hint', text: 'Recent orders:' }),
             state.recentOrderCodes.map((code) =>
               el('button', {
                 type: 'button',
                 className:
-                  state.trackedOrder?.orderCode === code ? 'btn-primary btn-sm mono' : 'btn-secondary btn-sm mono',
+                  state.trackedOrder?.orderCode === code
+                    ? 'btn-primary btn-sm mono'
+                    : 'btn-secondary btn-sm mono',
                 text: code,
                 onClick: () => actions.navigate(`#track/${code}`),
               })
@@ -67,7 +218,7 @@ export function renderTrackingView(container, actions) {
       el(
         'div',
         { className: 'empty-state' },
-        el('p', { className: 'empty-state-text', text: 'Fetching live order telemetry...' })
+        el('p', { className: 'empty-state-text', text: 'Fetching live order status and route...' })
       )
     );
     container.appendChild(page);
@@ -80,42 +231,71 @@ export function renderTrackingView(container, actions) {
 
   const order = state.trackedOrder;
   if (!order) {
-    page.appendChild(
+    // Show an interactive Bengaluru Kitchens Google Map + clear CTA when no order is active
+    const previewFrame = el('section', {
+      className: 'map-frame',
+      'aria-label': 'Bengaluru partner kitchens map',
+    });
+
+    previewFrame.appendChild(
       el(
         'div',
-        { className: 'empty-state' },
-        el('h2', { className: 'empty-state-title', text: 'No active order selected' }),
-        el('p', {
-          className: 'empty-state-text',
-          text: 'Place an order from any local Indian kitchen or enter your KX-XXXXX order code above to watch live kitchen prep and rider movement.',
-        }),
+        { className: 'map-toolbar' },
+        el('strong', { text: 'Bengaluru Live Delivery Coverage' }),
+        el('span', {
+          className: 'form-hint',
+          text: 'Place an order or enter a KX code above to track your rider turn-by-turn',
+        })
+      )
+    );
+
+    const previewMapHost = el('div', {
+      id: 'gmp-order-map',
+      className: 'gmp-map-canvas',
+    });
+    previewMapHost.appendChild(
+      el('div', { className: 'gmp-map-loading', text: 'Loading Google Map...' })
+    );
+    previewFrame.appendChild(previewMapHost);
+
+    previewFrame.appendChild(
+      el(
+        'div',
+        { className: 'map-legend' },
+        el('span', { text: 'Active zones: Indiranagar · Jayanagar · Koramangala · Lavelle Rd · HSR Layout' }),
         el(
           'div',
-          { style: 'display:flex;justify-content:center;gap:0.75rem;flex-wrap:wrap;' },
+          { className: 'tracking-empty-actions' },
           el('button', {
             type: 'button',
-            className: 'btn-primary',
+            className: 'btn-primary btn-sm',
             text: 'Order from Local Kitchens',
             onClick: () => actions.navigate('#home'),
           }),
           el('button', {
             type: 'button',
-            className: 'btn-secondary',
-            text: 'Open Partner Kitchen Portal',
+            className: 'btn-secondary btn-sm',
+            text: 'Partner Kitchen Portal',
             onClick: () => actions.navigate('#partner'),
           })
         )
       )
     );
+
+    page.appendChild(previewFrame);
     container.appendChild(page);
+    mountBengaluruOverviewMap(previewMapHost);
     return;
   }
 
   // Main 2-column Tracking Grid
   const grid = el('div', { className: 'tracking-grid' });
 
-  // LEFT: Interactive Neighborhood Vector City Map
-  const mapFrame = el('section', { className: 'map-frame', 'aria-label': 'Interactive live delivery map' });
+  // LEFT: Real-Time Google Maps Live Delivery Canvas
+  const mapFrame = el('section', {
+    className: 'map-frame',
+    'aria-label': 'Interactive live Google Maps delivery tracker',
+  });
 
   const liveBadge = el(
     'span',
@@ -124,11 +304,51 @@ export function renderTrackingView(container, actions) {
       className: `ws-live-indicator ${socket.connected ? '' : 'is-offline'}`,
     },
     el('span', { className: 'ws-live-dot', 'aria-hidden': 'true' }),
-    el('span', { text: socket.connected ? 'Live WebSocket Connected' : 'Reconnecting...' })
+    el('span', { text: socket.connected ? 'Live Tracking Active' : 'Reconnecting...' })
   );
 
-  const mapSvg = buildCityMapSvg(order);
-  mapSvg.style.transform = `scale(${state.mapZoom})`;
+  const followBtn = el('button', {
+    type: 'button',
+    className: activeMapState.followRider ? 'btn-primary btn-sm' : 'btn-secondary btn-sm',
+    text: activeMapState.followRider ? 'Following Rider' : 'Follow Rider',
+    onClick: () => {
+      activeMapState.followRider = !activeMapState.followRider;
+      followBtn.className = activeMapState.followRider
+        ? 'btn-primary btn-sm'
+        : 'btn-secondary btn-sm';
+      followBtn.textContent = activeMapState.followRider ? 'Following Rider' : 'Follow Rider';
+      if (activeMapState.followRider && activeMapState.map && activeMapState.riderMarker?.position) {
+        activeMapState.map.panTo(activeMapState.riderMarker.position);
+      }
+    },
+  });
+
+  const trafficBtn = el('button', {
+    type: 'button',
+    className: activeMapState.trafficVisible ? 'btn-primary btn-sm' : 'btn-secondary btn-sm',
+    text: activeMapState.trafficVisible ? 'Traffic On' : 'Traffic',
+    onClick: () => {
+      activeMapState.trafficVisible = !activeMapState.trafficVisible;
+      trafficBtn.className = activeMapState.trafficVisible
+        ? 'btn-primary btn-sm'
+        : 'btn-secondary btn-sm';
+      trafficBtn.textContent = activeMapState.trafficVisible ? 'Traffic On' : 'Traffic';
+      if (activeMapState.trafficLayer && activeMapState.map) {
+        activeMapState.trafficLayer.setMap(activeMapState.trafficVisible ? activeMapState.map : null);
+      }
+    },
+  });
+
+  const fitBtn = el('button', {
+    type: 'button',
+    className: 'btn-ghost btn-sm',
+    text: 'Fit Route',
+    onClick: () => {
+      if (activeMapState.map && activeMapState.bounds) {
+        activeMapState.map.fitBounds(activeMapState.bounds, 56);
+      }
+    },
+  });
 
   mapFrame.appendChild(
     el(
@@ -136,67 +356,54 @@ export function renderTrackingView(container, actions) {
       { className: 'map-toolbar' },
       el(
         'div',
-        { style: 'display:flex;align-items:center;gap:1rem;flex-wrap:wrap;' },
+        { className: 'map-toolbar-left' },
         el('strong', { className: 'mono', text: order.orderCode }),
         el('span', { className: 'meta-sep', 'aria-hidden': 'true', text: '·' }),
         liveBadge
       ),
-      el(
-        'div',
-        { style: 'display:flex;align-items:center;gap:0.4rem;' },
-        el('button', {
-          type: 'button',
-          className: 'btn-secondary btn-sm',
-          text: 'Zoom +',
-          onClick: () => {
-            state.mapZoom = Math.min(1.6, Number((state.mapZoom + 0.15).toFixed(2)));
-            mapSvg.style.transform = `scale(${state.mapZoom})`;
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'btn-secondary btn-sm',
-          text: 'Zoom −',
-          onClick: () => {
-            state.mapZoom = Math.max(1, Number((state.mapZoom - 0.15).toFixed(2)));
-            mapSvg.style.transform = `scale(${state.mapZoom})`;
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'btn-ghost btn-sm',
-          text: 'Reset',
-          onClick: () => {
-            state.mapZoom = 1;
-            mapSvg.style.transform = 'scale(1)';
-          },
-        })
-      )
+      el('div', { className: 'map-toolbar-controls' }, followBtn, trafficBtn, fitBtn)
     )
   );
 
-  mapFrame.appendChild(el('div', { className: 'map-viewport' }, mapSvg));
+  const mapHost = el('div', {
+    id: 'gmp-order-map',
+    className: 'gmp-map-canvas',
+  });
+  mapHost.appendChild(
+    el('div', { className: 'gmp-map-loading', text: 'Loading live Bengaluru road map...' })
+  );
+  mapFrame.appendChild(mapHost);
 
   mapFrame.appendChild(
     el(
       'div',
       { className: 'map-legend' },
-      el(
-        'span',
-        {
-          text: `Kitchen: ${order.restaurantName} (${order.restaurantArea}) → Delivery: ${order.pincode}`,
-        }
-      ),
       el('span', {
-        id: 'map-progress-text',
-        className: 'mono',
-        text:
-          order.status === 'out_for_delivery'
-            ? `Route ${Math.round(order.routeProgress * 100)}% complete`
-            : order.status === 'delivered'
-              ? 'Arrived at doorstep'
-              : 'Awaiting rider dispatch',
-      })
+        text: `Kitchen: ${order.restaurantName} (${order.restaurantArea}) → Delivery: ${order.pincode}`,
+      }),
+      el(
+        'div',
+        { className: 'map-legend-metrics' },
+        el('span', {
+          id: 'map-coords-text',
+          className: 'mono form-hint',
+          text:
+            order.status === 'out_for_delivery' && order.riderLatLng
+              ? formatCoordsLabel(order.riderLatLng)
+              : '',
+        }),
+        el('span', { id: 'map-distance-text', className: 'mono form-hint', text: '' }),
+        el('span', {
+          id: 'map-progress-text',
+          className: 'mono',
+          text:
+            order.status === 'out_for_delivery'
+              ? `Route ${Math.round((order.routeProgress || 0) * 100)}% complete`
+              : order.status === 'delivered'
+                ? 'Arrived at doorstep'
+                : 'Awaiting rider dispatch',
+        })
+      )
     )
   );
 
@@ -216,13 +423,13 @@ export function renderTrackingView(container, actions) {
         {},
         el('p', { className: 'section-kicker', text: statusMeta.label }),
         el('h2', {
-          style: 'font-family:var(--font-display);font-size:1.35rem;margin:0;',
+          className: 'tracking-kitchen-heading',
           text: order.restaurantName,
         })
       ),
       el(
         'div',
-        { style: 'text-align:right;' },
+        { className: 'tracking-eta-col' },
         el('div', {
           id: 'live-eta-value',
           className: 'eta-value',
@@ -235,7 +442,12 @@ export function renderTrackingView(container, actions) {
         }),
         el('span', {
           className: 'form-hint',
-          text: order.status === 'delivered' ? 'Delivered' : order.status === 'declined' ? 'Cancelled' : 'Estimated Arrival',
+          text:
+            order.status === 'delivered'
+              ? 'Delivered'
+              : order.status === 'declined'
+                ? 'Cancelled'
+                : 'Estimated Arrival',
         })
       )
     )
@@ -272,32 +484,63 @@ export function renderTrackingView(container, actions) {
     statusPanel.appendChild(list);
   }
 
-  // Helpful hint to try real-time owner control
+  // Real-time dispatch control so diners can watch live rider movement immediately or use Partner Portal
   if (order.status !== 'delivered' && order.status !== 'declined') {
+    const canDispatchNow =
+      order.status === 'placed' || order.status === 'accepted' || order.status === 'preparing';
+
+    const dispatchBtn = canDispatchNow
+      ? el('button', {
+          type: 'button',
+          className: 'btn-primary btn-sm',
+          text: 'Dispatch Live Rider',
+          onClick: async () => {
+            dispatchBtn.disabled = true;
+            dispatchBtn.textContent = 'Dispatching...';
+            try {
+              const res = await api.dispatchOrderLive(order.orderCode);
+              if (res?.order) {
+                state.trackedOrder = res.order;
+                showToast(`Rider ${res.order.riderName} is on the way!`);
+                renderTrackingView(container, actions);
+              }
+            } catch (err) {
+              showToast(err.message || 'Could not dispatch rider.', 'error');
+              dispatchBtn.disabled = false;
+              dispatchBtn.textContent = 'Dispatch Live Rider';
+            }
+          },
+        })
+      : null;
+
     statusPanel.appendChild(
       el(
         'div',
-        {
-          style:
-            'margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;',
-        },
+        { className: 'tracking-action-footer' },
         el('span', {
           className: 'form-hint',
-          text: 'Kitchen updates stream here live via WebSockets.',
+          text: canDispatchNow
+            ? 'Want to preview live road tracking right now?'
+            : 'Rider GPS updates stream live along the road route.',
         }),
-        el('button', {
-          type: 'button',
-          className: 'btn-secondary btn-sm',
-          text: 'Manage in Partner Portal',
-          onClick: () => actions.navigate('#partner'),
-        })
+        el(
+          'div',
+          { className: 'tracking-action-btns' },
+          dispatchBtn,
+          el('button', {
+            type: 'button',
+            className: 'btn-secondary btn-sm',
+            text: 'Partner Portal',
+            onClick: () => actions.navigate('#partner'),
+          })
+        )
       )
     );
   }
 
   sidebar.appendChild(statusPanel);
 
-  // Delivery Partner Card (shown when out for delivery or delivered)
+  // Delivery Partner Card
   if (order.riderName) {
     sidebar.appendChild(
       el(
@@ -306,16 +549,15 @@ export function renderTrackingView(container, actions) {
         el('p', { className: 'section-kicker', text: 'Assigned Delivery Partner' }),
         el(
           'div',
-          { style: 'display:flex;align-items:center;justify-content:space-between;gap:1rem;' },
+          { className: 'tracking-rider-row' },
           el(
             'div',
             {},
-            el('div', { style: 'font-weight:700;font-size:1rem;', text: order.riderName }),
+            el('div', { className: 'tracking-rider-name', text: order.riderName }),
             el('div', { className: 'mono form-hint', text: order.riderPhone })
           ),
           el('span', {
-            className: 'form-hint',
-            style: 'font-weight:600;color:var(--veg);',
+            className: 'tracking-rider-status',
             text: order.status === 'delivered' ? 'Handed Over' : 'Thermal Bag Sealed',
           })
         )
@@ -328,27 +570,18 @@ export function renderTrackingView(container, actions) {
   receiptPanel.appendChild(
     el(
       'div',
-      {
-        style:
-          'display:flex;align-items:baseline;justify-content:space-between;margin-bottom:0.85rem;',
-      },
-      el('h3', {
-        style: 'font-family:var(--font-display);font-size:1.15rem;margin:0;',
-        text: 'Order Receipt',
-      }),
+      { className: 'tracking-receipt-head' },
+      el('h3', { className: 'tracking-receipt-title', text: 'Order Receipt' }),
       el('span', { className: 'mono form-hint', text: formatClock(order.createdAt) })
     )
   );
 
-  const itemList = el('div', { style: 'margin-bottom:1rem;' });
+  const itemList = el('div', { className: 'tracking-receipt-items' });
   for (const it of order.items) {
     itemList.appendChild(
       el(
         'div',
-        {
-          style:
-            'display:flex;justify-content:space-between;font-size:0.875rem;padding:0.35rem 0;border-bottom:1px solid var(--border);',
-        },
+        { className: 'tracking-receipt-item' },
         el('span', { text: `${it.quantity} × ${it.item_name}` }),
         el('span', { className: 'mono', text: formatINR(it.unit_price_inr * it.quantity) })
       )
@@ -360,13 +593,26 @@ export function renderTrackingView(container, actions) {
     el(
       'div',
       { className: 'bill-rows' },
-      el('div', { className: 'bill-row' }, el('span', { text: 'Subtotal' }), el('span', { className: 'mono', text: formatINR(order.subtotalInr) })),
-      el('div', { className: 'bill-row' }, el('span', { text: 'GST (5%)' }), el('span', { className: 'mono', text: formatINR(order.gstInr) })),
+      el(
+        'div',
+        { className: 'bill-row' },
+        el('span', { text: 'Subtotal' }),
+        el('span', { className: 'mono', text: formatINR(order.subtotalInr) })
+      ),
+      el(
+        'div',
+        { className: 'bill-row' },
+        el('span', { text: 'GST (5%)' }),
+        el('span', { className: 'mono', text: formatINR(order.gstInr) })
+      ),
       el(
         'div',
         { className: 'bill-row' },
         el('span', { text: 'Delivery' }),
-        el('span', { className: 'mono', text: order.deliveryFeeInr === 0 ? 'FREE' : formatINR(order.deliveryFeeInr) })
+        el('span', {
+          className: 'mono',
+          text: order.deliveryFeeInr === 0 ? 'FREE' : formatINR(order.deliveryFeeInr),
+        })
       ),
       el(
         'div',
@@ -380,10 +626,7 @@ export function renderTrackingView(container, actions) {
   receiptPanel.appendChild(
     el(
       'div',
-      {
-        style:
-          'padding-top:0.85rem;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:0.25rem;font-size:0.8125rem;color:var(--ink-secondary);',
-      },
+      { className: 'tracking-receipt-meta' },
       el('div', {
         text: `Payment: ${order.payment.maskedDetail} (${
           order.payment.status === 'paid'
@@ -395,7 +638,7 @@ export function renderTrackingView(container, actions) {
       }),
       el('div', { className: 'mono form-hint', text: `Ref: ${order.payment.referenceCode}` }),
       el('div', {
-        style: 'margin-top:0.35rem;',
+        className: 'tracking-deliver-to',
         text: `Deliver to: ${order.customerName}, ${order.deliveryAddress} — ${order.pincode}`,
       })
     )
@@ -407,196 +650,377 @@ export function renderTrackingView(container, actions) {
   grid.appendChild(sidebar);
   page.appendChild(grid);
   container.appendChild(page);
+
+  mountLiveOrderGoogleMap(mapHost, order);
+}
+
+async function mountBengaluruOverviewMap(mapHost) {
+  const seq = activeMapState.renderSeq;
+  const kitchens = [
+    { name: 'Saffron & Clay', pos: { lat: 12.9784, lng: 77.6408 } },
+    { name: 'Dakshin Tiffin House', pos: { lat: 12.9299, lng: 77.5838 } },
+    { name: "Nizam's Dum Biryani", pos: { lat: 12.9352, lng: 77.6245 } },
+    { name: 'Bombay Chaat Atelier', pos: { lat: 12.9718, lng: 77.5993 } },
+    { name: 'Malabar Coast Kitchen', pos: { lat: 12.9121, lng: 77.6446 } },
+  ];
+
+  try {
+    const { Map, AdvancedMarkerElement, LatLngBounds } = await loadGoogleMapsLibraries();
+    if (seq !== activeMapState.renderSeq || !mapHost.isConnected) return;
+
+    clear(mapHost);
+    const map = new Map(mapHost, {
+      center: { lat: 12.9516, lng: 77.6146 },
+      zoom: 12,
+      mapId: 'DEMO_MAP_ID',
+      clickableIcons: false,
+      mapTypeControl: false,
+      streetViewControl: false,
+      fullscreenControl: true,
+      internalUsageAttributionIds: MAPS_ATTRIBUTION_IDS,
+    });
+
+    const bounds = new LatLngBounds();
+    for (const k of kitchens) {
+      const marker = new AdvancedMarkerElement({
+        map,
+        position: k.pos,
+        title: k.name,
+      });
+      marker.append(buildMarkerPin('kitchen', k.name));
+      bounds.extend(k.pos);
+    }
+
+    map.fitBounds(bounds, 48);
+    activeMapState.map = map;
+    activeMapState.bounds = bounds;
+  } catch (err) {
+    reportQuotaErrorIfApplicable(err);
+    if (seq !== activeMapState.renderSeq || !mapHost.isConnected) return;
+    clear(mapHost);
+    mapHost.appendChild(
+      el(
+        'div',
+        { className: 'gmp-map-fallback' },
+        el('p', {
+          text: 'Live Google Map could not load right now. Place an order or refresh to retry.',
+        })
+      )
+    );
+  }
+}
+
+async function mountLiveOrderGoogleMap(mapHost, order) {
+  const seq = activeMapState.renderSeq;
+  const origin = order.kitchenLatLng || { lat: 12.9784, lng: 77.6408 };
+  const destination = order.destLatLng || { lat: 12.9611, lng: 77.6387 };
+
+  try {
+    const { Map, TrafficLayer, Polyline, AdvancedMarkerElement, Route, LatLngBounds } =
+      await loadGoogleMapsLibraries();
+    if (seq !== activeMapState.renderSeq || !mapHost.isConnected) return;
+
+    clear(mapHost);
+    const map = new Map(mapHost, {
+      center: origin,
+      zoom: 14,
+      mapId: 'DEMO_MAP_ID',
+      clickableIcons: false,
+      mapTypeControl: false,
+      streetViewControl: false,
+      fullscreenControl: true,
+      internalUsageAttributionIds: MAPS_ATTRIBUTION_IDS,
+    });
+
+    const trafficLayer = new TrafficLayer();
+    if (activeMapState.trafficVisible) {
+      trafficLayer.setMap(map);
+    }
+
+    // Compute real drivable road route using the modern Routes API (Route.computeRoutes)
+    let roadPath = (order.routeLatLng || [origin, destination]).map(normalizeLatLng).filter(Boolean);
+    let routeDistanceMeters = null;
+
+    try {
+      const routeRes = await Route.computeRoutes({
+        origin,
+        destination,
+        travelMode: 'DRIVING',
+        fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
+        internalUsageAttributionIds: MAPS_ATTRIBUTION_IDS,
+      });
+
+      const primaryRoute = routeRes?.routes?.[0];
+      if (primaryRoute?.path && primaryRoute.path.length >= 2) {
+        const normalized = primaryRoute.path.map(normalizeLatLng).filter(Boolean);
+        if (normalized.length >= 2) {
+          roadPath = normalized;
+        }
+      }
+      if (typeof primaryRoute?.distanceMeters === 'number') {
+        routeDistanceMeters = primaryRoute.distanceMeters;
+      }
+    } catch (routeErr) {
+      reportQuotaErrorIfApplicable(routeErr);
+      // Gracefully keep server fallback geo polyline if Routes API fails
+    }
+
+    if (seq !== activeMapState.renderSeq || !mapHost.isConnected) return;
+
+    // Planned full road route
+    const plannedLine = new Polyline({
+      map,
+      path: roadPath,
+      strokeColor: '#B84A27',
+      strokeOpacity: 0.42,
+      strokeWeight: 5,
+    });
+
+    const progress =
+      order.status === 'delivered'
+        ? 1
+        : order.status === 'out_for_delivery'
+          ? Number(order.routeProgress || 0)
+          : 0;
+    const interp = interpolateLatLngPath(roadPath, progress);
+    const riderPoint = interp?.point || origin;
+
+    // Completed trail polyline
+    const completedLine = new Polyline({
+      map,
+      path: order.status === 'out_for_delivery' || order.status === 'delivered'
+        ? interp?.completedPath || [origin]
+        : [origin],
+      strokeColor: '#B84A27',
+      strokeOpacity: 0.96,
+      strokeWeight: 6,
+    });
+
+    // Kitchen Origin Marker (AdvancedMarkerElement with marker.append)
+    const kitchenMarker = new AdvancedMarkerElement({
+      map,
+      position: origin,
+      title: `Kitchen: ${order.restaurantName}`,
+    });
+    kitchenMarker.append(buildMarkerPin('kitchen', order.restaurantName.slice(0, 20)));
+
+    // Customer Doorstep Marker (AdvancedMarkerElement with marker.append)
+    const destMarker = new AdvancedMarkerElement({
+      map,
+      position: destination,
+      title: `Delivery: ${order.deliveryAddress}`,
+    });
+    destMarker.append(buildMarkerPin('dest', 'Your Doorstep'));
+
+    // Live Rider Marker (visible when dispatched or delivered)
+    const riderVisible = order.status === 'out_for_delivery' || order.status === 'delivered';
+    const riderPinEl = buildMarkerPin(
+      'rider',
+      order.riderName ? order.riderName.split(' ')[0] : 'Rider'
+    );
+    const riderMarker = new AdvancedMarkerElement({
+      map: riderVisible ? map : null,
+      position: riderPoint,
+      title: order.riderName ? `Rider: ${order.riderName}` : 'Delivery Rider',
+      zIndex: 100,
+    });
+    riderMarker.append(riderPinEl);
+
+    // Fit map viewport cleanly to full route
+    const bounds = new LatLngBounds();
+    for (const pt of roadPath) {
+      bounds.extend(pt);
+    }
+    bounds.extend(origin);
+    bounds.extend(destination);
+    map.fitBounds(bounds, 56);
+
+    activeMapState.orderCode = order.orderCode;
+    activeMapState.map = map;
+    activeMapState.trafficLayer = trafficLayer;
+    activeMapState.plannedLine = plannedLine;
+    activeMapState.completedLine = completedLine;
+    activeMapState.riderMarker = riderMarker;
+    activeMapState.riderPinEl = riderPinEl;
+    activeMapState.riderArrowEl = riderPinEl.querySelector('.gmp-rider-arrow');
+    activeMapState.roadPath = roadPath;
+    activeMapState.routeDistanceMeters = routeDistanceMeters;
+    activeMapState.bounds = bounds;
+    activeMapState.currentRiderPos = riderPoint;
+
+    const distEl = document.getElementById('map-distance-text');
+    if (distEl && routeDistanceMeters) {
+      distEl.textContent =
+        order.status === 'delivered'
+          ? 'Arrived'
+          : formatDistanceText(routeDistanceMeters, progress);
+    }
+
+    const coordsEl = document.getElementById('map-coords-text');
+    if (coordsEl && riderVisible && riderPoint) {
+      coordsEl.textContent = formatCoordsLabel(riderPoint);
+    }
+
+    // Replay any WebSocket coordinate update that arrived while the map was initializing
+    if (
+      activeMapState.pendingSocketUpdate &&
+      activeMapState.pendingSocketUpdate.orderCode === order.orderCode
+    ) {
+      const queued = activeMapState.pendingSocketUpdate;
+      activeMapState.pendingSocketUpdate = null;
+      updateLiveDeliveryMapFromSocket(queued);
+    }
+  } catch (err) {
+    reportQuotaErrorIfApplicable(err);
+    if (seq !== activeMapState.renderSeq || !mapHost.isConnected) return;
+    clear(mapHost);
+    mapHost.appendChild(
+      el(
+        'div',
+        { className: 'gmp-map-fallback' },
+        el('p', {
+          text: 'Unable to load Google Maps right now. Live status and ETA updates remain active on the right.',
+        })
+      )
+    );
+  }
 }
 
 /**
- * Renders a crisp Warm Spice Editorial neighborhood vector street map (800x520)
- * with arterial avenues, parks, water bodies, route polyline, kitchen pin,
- * customer pin, and smoothly animated scooter rider marker.
+ * Updates the live Google Maps delivery tracker in real time when WebSocket
+ * rider coordinate frames (`rider:location_updated`) arrive during an active delivery.
+ *
+ * - Smoothly animates the rider AdvancedMarkerElement between coordinates via rAF
+ * - Rotates the rider heading indicator along the direction of travel
+ * - Extends the completed route polyline and updates ETA, distance, and GPS readout
+ * - Buffers updates that arrive before the Google Map finishes mounting
  */
-function buildCityMapSvg(order) {
-  const svg = svgEl('svg', {
-    id: 'live-city-map',
-    class: 'city-map-svg',
-    viewBox: '0 0 800 520',
-    role: 'img',
-    'aria-label': `Live delivery map from ${order.restaurantName} to ${order.pincode}`,
-  });
+export function updateLiveDeliveryMapFromSocket(payload) {
+  if (!payload || typeof payload !== 'object') return;
 
-  // 1. Warm paper base map
-  svg.appendChild(svgEl('rect', { x: 0, y: 0, width: 800, height: 520, fill: '#F3ECE0' }));
-
-  // 2. Neighborhood green parks & lake
-  svg.appendChild(svgEl('rect', { x: 40, y: 34, width: 145, height: 64, rx: 10, fill: '#DFEAD8' }));
-  svg.appendChild(svgEl('text', { x: 56, y: 70, fill: '#4E6B47', 'font-size': 11, 'font-weight': 600, text: 'Cubbon Grove Park' }));
-
-  svg.appendChild(svgEl('rect', { x: 590, y: 36, width: 165, height: 60, rx: 12, fill: '#D7E6EB' }));
-  svg.appendChild(svgEl('text', { x: 616, y: 70, fill: '#466A78', 'font-size': 11, 'font-weight': 600, text: 'Ulsoor Lakefront' }));
-
-  svg.appendChild(svgEl('rect', { x: 284, y: 245, width: 102, height: 64, rx: 8, fill: '#DFEAD8' }));
-  svg.appendChild(svgEl('text', { x: 296, y: 281, fill: '#4E6B47', 'font-size': 10, 'font-weight': 600, text: 'Botanical Sq.' }));
-
-  svg.appendChild(svgEl('rect', { x: 584, y: 452, width: 170, height: 48, rx: 8, fill: '#DFEAD8' }));
-
-  // 3. Subtle city blocks
-  const blocks = [
-    [40, 128, 66, 74], [140, 128, 100, 74], [280, 128, 110, 74], [430, 128, 110, 74], [580, 128, 92, 74],
-    [40, 238, 66, 74], [140, 238, 100, 74], [430, 238, 110, 74], [580, 238, 92, 74],
-    [40, 348, 66, 68], [140, 348, 100, 68], [280, 348, 110, 68], [430, 348, 110, 68], [580, 348, 92, 68],
-  ];
-  for (const [bx, by, bw, bh] of blocks) {
-    svg.appendChild(svgEl('rect', { x: bx, y: by, width: bw, height: bh, rx: 4, fill: '#EAE0D0' }));
-  }
-
-  // 4. Arterial avenues & cross streets
-  const avenuesY = [110, 220, 330, 430];
-  const streetsX = [120, 260, 410, 560, 690];
-
-  for (const y of avenuesY) {
-    svg.appendChild(svgEl('line', { x1: 0, y1: y, x2: 800, y2: y, stroke: '#FFFFFF', 'stroke-width': 13 }));
-    svg.appendChild(svgEl('line', { x1: 0, y1: y, x2: 800, y2: y, stroke: '#DDD2C0', 'stroke-width': 1 }));
-  }
-  for (const x of streetsX) {
-    svg.appendChild(svgEl('line', { x1: x, y1: 0, x2: x, y2: 520, stroke: '#FFFFFF', 'stroke-width': 11 }));
-    svg.appendChild(svgEl('line', { x1: x, y1: 0, x2: x, y2: 520, stroke: '#DDD2C0', 'stroke-width': 1 }));
-  }
-
-  // Street Labels
-  const labels = [
-    [24, 103, 'MG Road'],
-    [24, 213, '100 Feet Road'],
-    [24, 323, '12th Main Indiranagar'],
-    [24, 423, 'Inner Ring Road'],
-    [418, 28, 'CMH Ave'],
-    [568, 28, '80ft Road'],
-  ];
-  for (const [lx, ly, text] of labels) {
-    svg.appendChild(svgEl('text', { x: lx, y: ly, fill: '#8B7E6F', 'font-size': 10, 'font-weight': 600, text }));
-  }
-
-  // 5. Route polyline
-  const routePts = (order.route || []).map((p) => `${p.x},${p.y}`).join(' ');
-  if (routePts) {
-    // Soft shadow road path
-    svg.appendChild(
-      svgEl('polyline', {
-        points: routePts,
-        fill: 'none',
-        stroke: 'rgba(184, 74, 39, 0.22)',
-        'stroke-width': 8,
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
-      })
-    );
-    // Dashed planned route
-    svg.appendChild(
-      svgEl('polyline', {
-        points: routePts,
-        fill: 'none',
-        stroke: '#B84A27',
-        'stroke-width': 3.5,
-        'stroke-dasharray': '8 7',
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round',
-      })
-    );
-  }
-
-  // 6. Kitchen Origin Pin
-  const k = order.kitchenCoords;
-  const kitchenGroup = svgEl('g', { transform: `translate(${k.x}, ${k.y})` });
-  kitchenGroup.appendChild(svgEl('circle', { r: 16, fill: 'rgba(28, 25, 23, 0.14)' }));
-  kitchenGroup.appendChild(svgEl('circle', { r: 11, fill: '#1C1917', stroke: '#FFFFFF', 'stroke-width': 2.5 }));
-  kitchenGroup.appendChild(svgEl('text', { y: 4, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': 10, 'font-weight': 700, text: 'K' }));
-  kitchenGroup.appendChild(
-    svgEl('rect', { x: -58, y: -36, width: 116, height: 20, rx: 4, fill: '#1C1917' })
-  );
-  kitchenGroup.appendChild(
-    svgEl('text', {
-      y: -22,
-      'text-anchor': 'middle',
-      fill: '#FAF8F4',
-      'font-size': 10,
-      'font-weight': 600,
-      text: order.restaurantName.slice(0, 18),
-    })
-  );
-  svg.appendChild(kitchenGroup);
-
-  // 7. Customer Destination Pin
-  const d = order.destCoords;
-  const destGroup = svgEl('g', { transform: `translate(${d.x}, ${d.y})` });
-  destGroup.appendChild(svgEl('circle', { r: 16, fill: 'rgba(29, 111, 66, 0.18)' }));
-  destGroup.appendChild(svgEl('circle', { r: 11, fill: '#1D6F42', stroke: '#FFFFFF', 'stroke-width': 2.5 }));
-  destGroup.appendChild(svgEl('text', { y: 4, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': 10, 'font-weight': 700, text: 'H' }));
-  destGroup.appendChild(
-    svgEl('rect', { x: -46, y: 16, width: 92, height: 20, rx: 4, fill: '#1D6F42' })
-  );
-  destGroup.appendChild(
-    svgEl('text', {
-      y: 30,
-      'text-anchor': 'middle',
-      fill: '#FFFFFF',
-      'font-size': 10,
-      'font-weight': 600,
-      text: 'Your Doorstep',
-    })
-  );
-  svg.appendChild(destGroup);
-
-  // 8. Live Animated Scooter / Rider Marker
-  const rp = order.riderPosition || k;
-  const riderVisible = order.status === 'out_for_delivery' || order.status === 'delivered';
-  const riderGroup = svgEl('g', {
-    id: 'live-rider-marker',
-    class: 'rider-marker-group',
-    transform: `translate(${rp.x}, ${rp.y})`,
-    opacity: riderVisible ? '1' : '0',
-  });
-
-  riderGroup.appendChild(svgEl('circle', { r: 22, fill: 'rgba(201, 122, 18, 0.24)' }));
-  riderGroup.appendChild(svgEl('circle', { r: 14, fill: '#B84A27', stroke: '#FFFFFF', 'stroke-width': 2.5 }));
-  // Directional scooter arrow icon
-  const arrow = svgEl('g', {
-    id: 'live-rider-arrow',
-    transform: `rotate(${rp.angle || 0})`,
-  });
-  arrow.appendChild(
-    svgEl('polygon', {
-      points: '7,0 -5,-5 -2,0 -5,5',
-      fill: '#FFFFFF',
-    })
-  );
-  riderGroup.appendChild(arrow);
-  svg.appendChild(riderGroup);
-
-  return svg;
-}
-
-/**
- * Smoothly updates only the rider SVG coordinates, ETA readout, and route %
- * when WebSocket `rider:location_updated` frames arrive—no full DOM rebuild!
- */
-export function patchLiveRiderPosition(payload) {
-  const marker = document.getElementById('live-rider-marker');
-  const arrow = document.getElementById('live-rider-arrow');
   const etaEl = document.getElementById('live-eta-value');
   const progEl = document.getElementById('map-progress-text');
+  const distEl = document.getElementById('map-distance-text');
+  const coordsEl = document.getElementById('map-coords-text');
 
-  if (marker && payload.riderPosition) {
-    marker.setAttribute('opacity', '1');
-    marker.setAttribute(
-      'transform',
-      `translate(${payload.riderPosition.x}, ${payload.riderPosition.y})`
-    );
-  }
-  if (arrow && payload.riderPosition) {
-    arrow.setAttribute('transform', `rotate(${payload.riderPosition.angle || 0})`);
-  }
   if (etaEl && typeof payload.etaMins === 'number') {
     etaEl.textContent = `${payload.etaMins} min`;
   }
   if (progEl && typeof payload.routeProgress === 'number') {
     progEl.textContent = `Route ${Math.round(payload.routeProgress * 100)}% complete`;
   }
+  if (distEl && activeMapState.routeDistanceMeters && typeof payload.routeProgress === 'number') {
+    distEl.textContent = formatDistanceText(
+      activeMapState.routeDistanceMeters,
+      payload.routeProgress
+    );
+  }
+
+  // If the Google Map is still initializing for this order, buffer the latest coordinate frame
+  if (!activeMapState.map || !activeMapState.riderMarker) {
+    activeMapState.pendingSocketUpdate = payload;
+    return;
+  }
+
+  if (payload.orderCode && activeMapState.orderCode && payload.orderCode !== activeMapState.orderCode) {
+    return;
+  }
+
+  const directLatLng = normalizeLatLng(
+    payload.riderLatLng ||
+      (payload.lat !== undefined && payload.lng !== undefined
+        ? { lat: payload.lat, lng: payload.lng }
+        : null)
+  );
+
+  // Snap smoothly along the Google Maps Routes API road path unless raw GPS override is pushed
+  let targetPos = directLatLng;
+  let completedBasePath = null;
+
+  if (
+    payload.source !== 'gps' &&
+    activeMapState.roadPath.length >= 2 &&
+    typeof payload.routeProgress === 'number'
+  ) {
+    const interp = interpolateLatLngPath(activeMapState.roadPath, payload.routeProgress);
+    if (interp?.point) {
+      targetPos = interp.point;
+      completedBasePath = interp.completedPath;
+    }
+  }
+
+  if (!targetPos) return;
+
+  if (!activeMapState.riderMarker.map) {
+    activeMapState.riderMarker.map = activeMapState.map;
+  }
+
+  const startPos = activeMapState.currentRiderPos || targetPos;
+  const heading =
+    Number.isFinite(Number(payload.riderLatLng?.heading)) && payload.source === 'gps'
+      ? Number(payload.riderLatLng.heading)
+      : computeHeadingDegrees(startPos, targetPos);
+
+  if (activeMapState.riderArrowEl && heading !== null) {
+    activeMapState.riderArrowEl.style.transform = `rotate(${heading}deg)`;
+  }
+
+  if (coordsEl) {
+    coordsEl.textContent = formatCoordsLabel(targetPos);
+  }
+
+  // Animate marker glide over 900ms using requestAnimationFrame
+  cancelRiderAnimation();
+  const durationMs = 900;
+  const startTime = performance.now();
+  const mapSeq = activeMapState.renderSeq;
+
+  const step = (now) => {
+    if (mapSeq !== activeMapState.renderSeq || !activeMapState.map || !activeMapState.riderMarker) {
+      activeMapState.animFrameId = null;
+      return;
+    }
+
+    const elapsed = now - startTime;
+    const t = Math.min(1, elapsed / durationMs);
+    const eased = 1 - Math.pow(1 - t, 3); // ease-out cubic
+
+    const cur = {
+      lat: startPos.lat + (targetPos.lat - startPos.lat) * eased,
+      lng: startPos.lng + (targetPos.lng - startPos.lng) * eased,
+    };
+
+    activeMapState.riderMarker.position = cur;
+    activeMapState.currentRiderPos = cur;
+
+    if (activeMapState.completedLine) {
+      if (completedBasePath && completedBasePath.length > 1) {
+        activeMapState.completedLine.setPath([...completedBasePath.slice(0, -1), cur]);
+      } else {
+        const existingPath = activeMapState.completedLine.getPath();
+        if (existingPath && existingPath.getLength() > 0) {
+          existingPath.setAt(existingPath.getLength() - 1, cur);
+        }
+      }
+    }
+
+    if (t < 1) {
+      activeMapState.animFrameId = requestAnimationFrame(step);
+    } else {
+      activeMapState.animFrameId = null;
+      activeMapState.riderMarker.position = targetPos;
+      activeMapState.currentRiderPos = targetPos;
+      if (activeMapState.completedLine && completedBasePath) {
+        activeMapState.completedLine.setPath(completedBasePath);
+      }
+      if (activeMapState.followRider) {
+        activeMapState.map.panTo(targetPos);
+      }
+    }
+  };
+
+  activeMapState.animFrameId = requestAnimationFrame(step);
 }
+
+// Backwards-compatible alias
+export const patchLiveRiderPosition = updateLiveDeliveryMapFromSocket;

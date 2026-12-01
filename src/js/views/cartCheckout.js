@@ -295,11 +295,20 @@ export function renderCartDrawer(drawerEl, backdropEl, actions) {
     )
   );
 
+  if (!state.user) {
+    footer.appendChild(
+      el('p', {
+        style: 'margin:0 0 0.65rem;font-size:0.78rem;color:#c9b8a8;text-align:center;',
+        text: 'Sign in required to place an order.',
+      })
+    );
+  }
+
   footer.appendChild(
     el('button', {
       type: 'button',
       className: 'cart-checkout-pill',
-      text: 'Checkout',
+      text: state.user ? 'Checkout' : 'Sign In to Checkout',
       onClick: () => {
         actions.toggleDrawer(false);
         actions.openCheckout();
@@ -347,6 +356,15 @@ function buildDynamicUpiQrSvg(amountInr, restaurantName) {
 }
 
 export function openCheckoutModal(modalRoot, actions) {
+  if (!state.user) {
+    showToast('Please sign in or create an account to place your order.');
+    actions.openAuth('login', 'customer', {
+      reason: 'checkout',
+      onSuccess: () => openCheckoutModal(modalRoot, actions),
+    });
+    return;
+  }
+
   const totals = getCartTotals();
   if (state.cart.items.length === 0) {
     showToast('Add dishes to your bag before checking out.', 'error');

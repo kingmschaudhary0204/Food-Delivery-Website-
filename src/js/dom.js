@@ -18,7 +18,13 @@ export function el(tag, attrs = {}, ...children) {
       }
     } else if (key.startsWith('on') && typeof value === 'function') {
       node.addEventListener(key.slice(2).toLowerCase(), value);
-    } else if (key === 'checked' || key === 'disabled' || key === 'required' || key === 'selected') {
+    } else if (
+      key === 'checked' ||
+      key === 'disabled' ||
+      key === 'required' ||
+      key === 'selected' ||
+      key === 'noValidate'
+    ) {
       node[key] = Boolean(value);
     } else if (key === 'value') {
       node.value = String(value);

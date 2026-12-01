@@ -24,6 +24,22 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
+    <!-- Google Maps Platform Demo Key Quota Defense Banner -->
+    <div id="gmp-quota-banner" class="gmp-quota-banner" role="alert" hidden>
+      <div class="gmp-quota-banner-inner">
+        <span>
+          Google Maps Platform quota reached. If you are the app owner, visit
+          <a
+            href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+            target="_blank"
+            rel="noopener noreferrer"
+          >maps developer site</a>
+          for instructions to update your account.
+        </span>
+        <button type="button" id="gmp-quota-dismiss" class="gmp-quota-dismiss" aria-label="Dismiss quota notice">×</button>
+      </div>
+    </div>
+
     <header class="topbar" role="banner">
       <div class="topbar-inner">
         <!-- Zone 1: Single-line Brand Wordmark -->

@@ -2,13 +2,24 @@ import { el, clear, formatINR, formatClock, ORDER_STATUS_META, showToast } from 
 import { api, setAuthToken } from '../api.js';
 import { state } from '../store.js';
 
+let activeModalGen = 0;
+
+function isValidEmailClient(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+}
+
 /**
- * Slide-in 'User Profile' modal triggered by clicking #nav-auth-btn (Sign In / User).
- * When signed out: lets users Sign In or Create Account (Customer or Owner) while previewing
- * Order History & Saved Addresses benefits.
- * When signed in: displays live Order History and full Saved Addresses management.
+ * Slide-in 'User Profile' & Auth modal triggered by clicking #nav-auth-btn (Sign In / User)
+ * or navigating to #login / #signup.
+ * Mounts immediately without blocking on network requests, reads live input values on submit
+ * (autofill-safe), and validates inline so login and signup always give clear feedback.
  */
-export async function openAuthModal(modalRoot, initialMode, initialRole, actions) {
+export function openAuthModal(modalRoot, initialMode, initialRole, actions, options = {}) {
+  if (!modalRoot) return;
+
+  const myGen = ++activeModalGen;
+  const isCheckoutGate = options?.reason === 'checkout';
+  const onSuccess = typeof options?.onSuccess === 'function' ? options.onSuccess : null;
   let mode = initialMode === 'register' ? 'register' : 'login';
   let role = initialRole === 'owner' ? 'owner' : 'customer';
   let activeProfileTab = 'orders'; // 'orders' | 'addresses'
@@ -16,6 +27,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
   let unclaimed = [];
   let errorMsg = '';
   let submitting = false;
+  let showPassword = false;
 
   // Profile data state (loaded when authenticated)
   let orders = [];
@@ -42,141 +54,263 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     isDefault: false,
   };
 
+  // Mount persistent panel shell once so tab/mode switches never replay the slide-in animation
+  clear(modalRoot);
+  modalRoot.classList.add('is-slide-panel');
+  modalRoot.hidden = false;
+
+  const headerTitle = el('h2', { className: 'modal-title', text: 'User Profile' });
+  const headerSubtitle = el('p', { className: 'form-hint', text: '' });
+  const body = el('div', { className: 'profile-slide-body' });
+
+  function isAlive() {
+    return myGen === activeModalGen && !modalRoot.hidden;
+  }
+
   function close() {
+    activeModalGen += 1;
     clear(modalRoot);
     modalRoot.classList.remove('is-slide-panel');
     modalRoot.hidden = true;
+    if (window.location.hash === '#login' || window.location.hash === '#signup' || window.location.hash === '#register') {
+      actions.navigate('#home');
+    }
   }
 
+  const panel = el(
+    'div',
+    {
+      className: 'profile-slide-panel',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': 'User Profile & Account Access',
+    },
+    el(
+      'div',
+      { className: 'modal-header' },
+      el('div', {}, headerTitle, headerSubtitle),
+      el('button', {
+        type: 'button',
+        className: 'btn-ghost btn-sm',
+        text: 'Close',
+        onClick: close,
+      })
+    ),
+    body
+  );
+
+  modalRoot.appendChild(panel);
+
   async function loadProfileData() {
-    if (!state.user) return;
+    if (!state.user || !isAlive()) return;
     loadingProfileData = true;
-    render();
+    renderBody();
     try {
       const [ordersRes, addrRes] = await Promise.all([
         api.getMyOrders(),
         api.getAddresses(),
       ]);
+      if (!isAlive()) return;
       orders = ordersRes.orders || [];
       addresses = addrRes.addresses || [];
-      addrVals.recipientName = state.user.name || '';
+      addrVals.recipientName = state.user?.name || '';
     } catch (err) {
-      showToast(err.message || 'Could not load profile details.', 'error');
-    } finally {
-      loadingProfileData = false;
-      render();
-    }
-  }
-
-  if (!state.user) {
-    try {
-      const res = await api.getUnclaimedRestaurants();
-      unclaimed = res.restaurants || [];
-      if (unclaimed.length > 0) {
-        authVals.claimRestaurantId = String(unclaimed[0].id);
+      if (isAlive()) {
+        showToast(err.message || 'Could not load profile details.', 'error');
       }
-    } catch {
-      unclaimed = [];
+    } finally {
+      if (isAlive()) {
+        loadingProfileData = false;
+        renderBody();
+      }
     }
   }
 
-  function render() {
-    clear(modalRoot);
-    modalRoot.classList.add('is-slide-panel');
-    modalRoot.hidden = false;
+  // Fetch unclaimed kitchens in the background without blocking modal opening
+  if (!state.user) {
+    api
+      .getUnclaimedRestaurants()
+      .then((res) => {
+        if (!isAlive() || state.user) return;
+        unclaimed = res.restaurants || [];
+        if (unclaimed.length > 0 && !authVals.claimRestaurantId) {
+          authVals.claimRestaurantId = String(unclaimed[0].id);
+        }
+        // Only refresh DOM if currently viewing the owner registration select
+        if (mode === 'register' && role === 'owner' && !submitting) {
+          const existingSelect = body.querySelector('#auth-claim');
+          if (!existingSelect) {
+            renderBody();
+          }
+        }
+      })
+      .catch(() => {
+        unclaimed = [];
+      });
+  }
 
-    const panel = el('div', {
-      className: 'profile-slide-panel',
-      role: 'dialog',
-      'aria-modal': 'true',
-      'aria-label': 'User Profile',
-    });
-
-    // Slide-in Modal Header
-    panel.appendChild(
-      el(
-        'div',
-        { className: 'modal-header' },
-        el(
-          'div',
-          {},
-          el('h2', { className: 'modal-title', text: 'User Profile' }),
-          el('p', {
-            className: 'form-hint',
-            text: state.user
-              ? 'Order history, saved delivery addresses & account settings'
-              : 'Sign in to view order history and manage saved addresses',
-          })
-        ),
-        el('button', {
-          type: 'button',
-          className: 'btn-ghost btn-sm',
-          text: 'Close',
-          onClick: close,
-        })
-      )
-    );
-
-    const body = el('div', { className: 'profile-slide-body' });
+  function renderBody() {
+    if (!isAlive()) return;
+    clear(body);
 
     if (!state.user) {
+      headerTitle.textContent = isCheckoutGate
+        ? mode === 'login'
+          ? 'Sign In to Order'
+          : 'Create Account to Order'
+        : mode === 'login'
+          ? 'Sign In to KhaanaX'
+          : 'Create Your Account';
+      headerSubtitle.textContent = isCheckoutGate
+        ? 'Sign in or create an account to complete your order and track delivery live'
+        : mode === 'login'
+          ? 'Access order history, saved delivery addresses & Partner Kitchen'
+          : 'Join as a diner or restaurant owner in seconds';
       renderSignedOutAuth(body);
     } else {
+      headerTitle.textContent = 'User Profile';
+      headerSubtitle.textContent = 'Order history, saved delivery addresses & account settings';
       renderSignedInProfile(body);
     }
-
-    panel.appendChild(body);
-    modalRoot.appendChild(panel);
   }
 
-  function renderSignedOutAuth(body) {
+  function renderSignedOutAuth(container) {
     // Mode switcher (Sign In vs Create Account)
-    body.appendChild(
+    container.appendChild(
       el(
         'div',
-        { className: 'segmented-bar', style: 'margin-bottom:1.15rem;' },
+        { className: 'segmented-bar', role: 'tablist', style: 'margin-bottom:1.15rem;' },
         el('button', {
           type: 'button',
+          role: 'tab',
+          'aria-selected': mode === 'login' ? 'true' : 'false',
           className: `seg-btn ${mode === 'login' ? 'is-active' : ''}`,
           style: 'flex:1;',
           text: 'Sign In',
           onClick: () => {
+            if (mode === 'login') return;
             mode = 'login';
             errorMsg = '';
-            render();
+            renderBody();
           },
         }),
         el('button', {
           type: 'button',
+          role: 'tab',
+          'aria-selected': mode === 'register' ? 'true' : 'false',
           className: `seg-btn ${mode === 'register' ? 'is-active' : ''}`,
           style: 'flex:1;',
           text: 'Create Account',
           onClick: () => {
+            if (mode === 'register') return;
             mode = 'register';
             errorMsg = '';
-            render();
+            renderBody();
           },
         })
       )
     );
 
+    let nameInput = null;
+    let claimSelect = null;
+
+    const emailInput = el('input', {
+      id: 'auth-email',
+      name: 'email',
+      type: 'email',
+      autocomplete: 'email',
+      className: 'form-input',
+      placeholder: 'you@example.com',
+      value: authVals.email,
+      disabled: submitting,
+      onInput: (e) => {
+        authVals.email = e.target.value;
+      },
+      onChange: (e) => {
+        authVals.email = e.target.value;
+      },
+    });
+
+    const passwordInput = el('input', {
+      id: 'auth-pw',
+      name: 'password',
+      type: showPassword ? 'text' : 'password',
+      autocomplete: mode === 'login' ? 'current-password' : 'new-password',
+      className: 'form-input auth-pw-input',
+      placeholder: 'Minimum 6 characters',
+      value: authVals.password,
+      disabled: submitting,
+      onInput: (e) => {
+        authVals.password = e.target.value;
+      },
+      onChange: (e) => {
+        authVals.password = e.target.value;
+      },
+    });
+
+    const togglePwBtn = el('button', {
+      type: 'button',
+      className: 'auth-pw-toggle',
+      text: showPassword ? 'Hide' : 'Show',
+      'aria-label': showPassword ? 'Hide password' : 'Show password',
+      onClick: () => {
+        showPassword = !showPassword;
+        passwordInput.type = showPassword ? 'text' : 'password';
+        togglePwBtn.textContent = showPassword ? 'Hide' : 'Show';
+        togglePwBtn.setAttribute('aria-label', showPassword ? 'Hide password' : 'Show password');
+        passwordInput.focus();
+      },
+    });
+
     const form = el('form', {
+      noValidate: true,
       onSubmit: async (e) => {
         e.preventDefault();
         if (submitting) return;
+
+        // Read live DOM values directly so browser autofill / paste always works
+        if (nameInput) authVals.name = nameInput.value;
+        authVals.email = emailInput.value;
+        authVals.password = passwordInput.value;
+        if (claimSelect) authVals.claimRestaurantId = claimSelect.value;
+
+        const cleanName = authVals.name.trim();
+        const cleanEmail = authVals.email.trim().toLowerCase();
+        const cleanPassword = authVals.password;
+
+        // Explicit inline client-side validation with clear messages
+        if (mode === 'register' && (cleanName.length < 2 || cleanName.length > 80)) {
+          errorMsg = 'Please enter your full name (at least 2 characters).';
+          renderBody();
+          body.querySelector('#auth-name')?.focus();
+          return;
+        }
+        if (!cleanEmail || !isValidEmailClient(cleanEmail)) {
+          errorMsg = 'Please enter a valid email address (for example, name@example.com).';
+          renderBody();
+          body.querySelector('#auth-email')?.focus();
+          return;
+        }
+        if (cleanPassword.length < 6) {
+          errorMsg = 'Password must be at least 6 characters long.';
+          renderBody();
+          body.querySelector('#auth-pw')?.focus();
+          return;
+        }
+
         submitting = true;
         errorMsg = '';
-        render();
+        renderBody();
 
         try {
           let data;
           if (mode === 'login') {
-            data = await api.login({ email: authVals.email, password: authVals.password });
+            data = await api.login({ email: cleanEmail, password: cleanPassword });
           } else {
             data = await api.register({
-              name: authVals.name,
-              email: authVals.email,
-              password: authVals.password,
+              name: cleanName,
+              email: cleanEmail,
+              password: cleanPassword,
               role,
               claimRestaurantId:
                 role === 'owner' && authVals.claimRestaurantId
@@ -188,20 +322,36 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
           setAuthToken(data.token);
           state.user = data.user;
           submitting = false;
-          showToast(`Welcome, ${data.user.name}.`);
+          authVals.password = '';
+          showToast(
+            mode === 'register'
+              ? `Account created! Welcome to KhaanaX, ${data.user.name}.`
+              : `Welcome back, ${data.user.name}.`
+          );
           actions.updateTopbar();
 
-          if (data.user.role === 'owner' && initialRole === 'owner') {
+          if (onSuccess) {
+            close();
+            actions.rerender();
+            onSuccess();
+          } else if (data.user.role === 'owner' && (initialRole === 'owner' || mode === 'register')) {
             close();
             actions.navigate('#partner');
           } else {
+            if (
+              window.location.hash === '#login' ||
+              window.location.hash === '#signup' ||
+              window.location.hash === '#register'
+            ) {
+              window.location.hash = '#home';
+            }
             actions.rerender();
             await loadProfileData();
           }
         } catch (err) {
-          errorMsg = err.message || 'Authentication failed.';
+          errorMsg = err.message || 'Authentication failed. Please try again.';
           submitting = false;
-          render();
+          renderBody();
         }
       },
     });
@@ -225,8 +375,12 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
               style: 'flex:1;',
               text: 'Diner / Customer',
               onClick: () => {
+                if (role === 'customer') return;
+                if (nameInput) authVals.name = nameInput.value;
+                authVals.email = emailInput.value;
+                authVals.password = passwordInput.value;
                 role = 'customer';
-                render();
+                renderBody();
               },
             }),
             el('button', {
@@ -235,28 +389,41 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
               style: 'flex:1;',
               text: 'Restaurant Owner',
               onClick: () => {
+                if (role === 'owner') return;
+                if (nameInput) authVals.name = nameInput.value;
+                authVals.email = emailInput.value;
+                authVals.password = passwordInput.value;
                 role = 'owner';
-                render();
+                renderBody();
               },
             })
           )
         )
       );
 
+      nameInput = el('input', {
+        id: 'auth-name',
+        name: 'name',
+        type: 'text',
+        autocomplete: 'name',
+        className: 'form-input',
+        placeholder: role === 'owner' ? 'Chef Vikramjit Singh' : 'Priya Menon',
+        value: authVals.name,
+        disabled: submitting,
+        onInput: (e) => {
+          authVals.name = e.target.value;
+        },
+        onChange: (e) => {
+          authVals.name = e.target.value;
+        },
+      });
+
       form.appendChild(
         el(
           'div',
           { className: 'form-field' },
           el('label', { className: 'form-label', for: 'auth-name', text: 'Full Name' }),
-          el('input', {
-            id: 'auth-name',
-            type: 'text',
-            className: 'form-input',
-            required: true,
-            placeholder: role === 'owner' ? 'Chef Vikramjit Singh' : 'Priya Menon',
-            value: authVals.name,
-            onInput: (e) => (authVals.name = e.target.value),
-          })
+          nameInput
         )
       );
     }
@@ -266,15 +433,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
         'div',
         { className: 'form-field' },
         el('label', { className: 'form-label', for: 'auth-email', text: 'Email Address' }),
-        el('input', {
-          id: 'auth-email',
-          type: 'email',
-          className: 'form-input',
-          required: true,
-          placeholder: 'you@example.com',
-          value: authVals.email,
-          onInput: (e) => (authVals.email = e.target.value),
-        })
+        emailInput
       )
     );
 
@@ -283,41 +442,49 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
         'div',
         { className: 'form-field' },
         el('label', { className: 'form-label', for: 'auth-pw', text: 'Password' }),
-        el('input', {
-          id: 'auth-pw',
-          type: 'password',
-          className: 'form-input',
-          required: true,
-          minlength: 6,
-          placeholder: 'Minimum 6 characters',
-          value: authVals.password,
-          onInput: (e) => (authVals.password = e.target.value),
-        })
+        el('div', { className: 'auth-pw-wrap' }, passwordInput, togglePwBtn),
+        mode === 'register'
+          ? el('span', { className: 'form-hint', text: 'Use at least 6 characters.' })
+          : null
       )
     );
 
     if (mode === 'register' && role === 'owner' && unclaimed.length > 0) {
+      claimSelect = el(
+        'select',
+        {
+          id: 'auth-claim',
+          name: 'claimRestaurantId',
+          className: 'form-select',
+          disabled: submitting,
+          onChange: (e) => {
+            authVals.claimRestaurantId = e.target.value;
+          },
+        },
+        el('option', {
+          value: '',
+          selected: authVals.claimRestaurantId === '',
+          text: 'Launch my own new kitchen later',
+        }),
+        unclaimed.map((r) =>
+          el('option', {
+            value: String(r.id),
+            selected: authVals.claimRestaurantId === String(r.id),
+            text: `${r.name} · ${r.cuisine} (${r.city_area})`,
+          })
+        )
+      );
+
       form.appendChild(
         el(
           'div',
           { className: 'form-field' },
-          el('label', { className: 'form-label', for: 'auth-claim', text: 'Assign Seeded Kitchen (Optional)' }),
-          el(
-            'select',
-            {
-              id: 'auth-claim',
-              className: 'form-select',
-              onChange: (e) => (authVals.claimRestaurantId = e.target.value),
-            },
-            el('option', { value: '', selected: authVals.claimRestaurantId === '', text: 'Launch my own new kitchen later' }),
-            unclaimed.map((r) =>
-              el('option', {
-                value: String(r.id),
-                selected: authVals.claimRestaurantId === String(r.id),
-                text: `${r.name} · ${r.cuisine} (${r.city_area})`,
-              })
-            )
-          )
+          el('label', {
+            className: 'form-label',
+            for: 'auth-claim',
+            text: 'Assign Seeded Kitchen (Optional)',
+          }),
+          claimSelect
         )
       );
     }
@@ -329,24 +496,52 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
         style: 'width:100%;margin-top:0.5rem;',
         disabled: submitting,
         text: submitting
-          ? 'Please wait...'
-          : mode === 'login'
-            ? 'Sign In & Open Profile'
-            : role === 'owner'
-              ? 'Create Partner Account'
-              : 'Create Account & Open Profile',
+          ? mode === 'login'
+            ? 'Signing in...'
+            : 'Creating account...'
+          : isCheckoutGate
+            ? mode === 'login'
+              ? 'Sign In & Continue to Checkout'
+              : 'Create Account & Continue to Checkout'
+            : mode === 'login'
+              ? 'Sign In & Open Profile'
+              : role === 'owner'
+                ? 'Create Partner Account'
+                : 'Create Account & Open Profile',
       })
     );
 
-    body.appendChild(form);
+    container.appendChild(form);
+
+    // Clear inline switch prompt between Login and Sign Up
+    container.appendChild(
+      el(
+        'div',
+        { className: 'auth-switch-prompt' },
+        el('span', {
+          className: 'form-hint',
+          text: mode === 'login' ? 'New to KhaanaX?' : 'Already have an account?',
+        }),
+        el('button', {
+          type: 'button',
+          className: 'auth-switch-link',
+          text: mode === 'login' ? 'Create an account' : 'Sign in instead',
+          onClick: () => {
+            mode = mode === 'login' ? 'register' : 'login';
+            errorMsg = '';
+            renderBody();
+          },
+        })
+      )
+    );
 
     // Profile benefits preview + any guest session orders
-    body.appendChild(
+    container.appendChild(
       el(
         'div',
         {
           style:
-            'margin-top:1.75rem;padding-top:1.25rem;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:0.65rem;',
+            'margin-top:1.35rem;padding-top:1.15rem;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:0.65rem;',
         },
         el('div', {
           style: 'font-family:var(--font-display);font-size:1.05rem;font-weight:600;',
@@ -364,7 +559,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     );
 
     if (state.recentOrderCodes.length > 0) {
-      body.appendChild(
+      container.appendChild(
         el(
           'div',
           { style: 'margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--border);' },
@@ -393,9 +588,9 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     }
   }
 
-  function renderSignedInProfile(body) {
+  function renderSignedInProfile(container) {
     // Identity strip
-    body.appendChild(
+    container.appendChild(
       el(
         'div',
         { className: 'profile-identity-strip' },
@@ -430,7 +625,9 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
               await actions.logout();
               orders = [];
               addresses = [];
-              render();
+              mode = 'login';
+              errorMsg = '';
+              renderBody();
             },
           })
         )
@@ -438,7 +635,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     );
 
     // Profile Tabs: Order History | Saved Addresses
-    body.appendChild(
+    container.appendChild(
       el(
         'div',
         { className: 'segmented-bar', role: 'tablist', style: 'margin-bottom:1.25rem;' },
@@ -451,7 +648,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
           text: `Order History (${orders.length})`,
           onClick: () => {
             activeProfileTab = 'orders';
-            render();
+            renderBody();
           },
         }),
         el('button', {
@@ -463,14 +660,14 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
           text: `Saved Addresses (${addresses.length})`,
           onClick: () => {
             activeProfileTab = 'addresses';
-            render();
+            renderBody();
           },
         })
       )
     );
 
     if (loadingProfileData) {
-      body.appendChild(
+      container.appendChild(
         el(
           'div',
           { className: 'empty-state', style: 'padding:2rem 1rem;' },
@@ -481,15 +678,15 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     }
 
     if (activeProfileTab === 'orders') {
-      renderOrdersTab(body);
+      renderOrdersTab(container);
     } else {
-      renderAddressesTab(body);
+      renderAddressesTab(container);
     }
   }
 
-  function renderOrdersTab(body) {
+  function renderOrdersTab(container) {
     if (orders.length === 0) {
-      body.appendChild(
+      container.appendChild(
         el(
           'div',
           { className: 'empty-state', style: 'padding:2rem 1rem;' },
@@ -518,7 +715,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
         .map((it) => `${it.quantity}× ${it.item_name}`)
         .join(' · ');
 
-      body.appendChild(
+      container.appendChild(
         el(
           'article',
           { className: 'profile-order-card' },
@@ -569,8 +766,8 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     }
   }
 
-  function renderAddressesTab(body) {
-    body.appendChild(
+  function renderAddressesTab(container) {
+    container.appendChild(
       el(
         'div',
         {
@@ -585,7 +782,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
           onClick: () => {
             showAddAddressForm = !showAddAddressForm;
             addressError = '';
-            render();
+            renderBody();
           },
         })
       )
@@ -602,7 +799,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
             if (savingAddress) return;
             savingAddress = true;
             addressError = '';
-            render();
+            renderBody();
             try {
               await api.createAddress(addrVals);
               const res = await api.getAddresses();
@@ -613,11 +810,11 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
               addrVals.instructions = '';
               addrVals.isDefault = false;
               showToast('Delivery address saved.');
-              render();
+              renderBody();
             } catch (err) {
               addressError = err.message || 'Unable to save address.';
               savingAddress = false;
-              render();
+              renderBody();
             }
           },
         },
@@ -723,11 +920,11 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
           text: savingAddress ? 'Saving...' : 'Save Delivery Address',
         })
       );
-      body.appendChild(form);
+      container.appendChild(form);
     }
 
     if (addresses.length === 0 && !showAddAddressForm) {
-      body.appendChild(
+      container.appendChild(
         el(
           'div',
           { className: 'empty-state', style: 'padding:2rem 1rem;' },
@@ -742,7 +939,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
             text: '+ Add Your First Address',
             onClick: () => {
               showAddAddressForm = true;
-              render();
+              renderBody();
             },
           })
         )
@@ -751,7 +948,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     }
 
     for (const addr of addresses) {
-      body.appendChild(
+      container.appendChild(
         el(
           'article',
           { className: 'saved-address-card' },
@@ -796,7 +993,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
                       const res = await api.getAddresses();
                       addresses = res.addresses || [];
                       showToast(`${addr.label} set as default address.`);
-                      render();
+                      renderBody();
                     } catch (err) {
                       showToast(err.message, 'error');
                     }
@@ -813,7 +1010,7 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
                   const res = await api.getAddresses();
                   addresses = res.addresses || [];
                   showToast('Saved address removed.');
-                  render();
+                  renderBody();
                 } catch (err) {
                   showToast(err.message, 'error');
                 }
@@ -825,8 +1022,8 @@ export async function openAuthModal(modalRoot, initialMode, initialRole, actions
     }
   }
 
-  render();
+  renderBody();
   if (state.user) {
-    await loadProfileData();
+    loadProfileData();
   }
 }
